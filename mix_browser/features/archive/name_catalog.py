@@ -62,6 +62,10 @@ _XCC_NAME_LIST_PATHS = {
     "ra2yr": _NAME_SOURCE_DIRECTORY / "xcc" / "ra2 mix description.txt",
 }
 XCC_NAME_GAME_KEYS = frozenset(_XCC_NAME_LIST_PATHS)
+NAME_SOURCE_GAME_KEYS = {
+    "xcc": XCC_NAME_GAME_KEYS,
+    "community": frozenset(MIX_NAME_GAME_KEYS),
+}
 
 
 # @arch mix-browser.community-name-database-path utility | en: Resolves the optional community database location inside portable user data | zh: 解析便携式用户资料目录内可选社区数据库的存储位置

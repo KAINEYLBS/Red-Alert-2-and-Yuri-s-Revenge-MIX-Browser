@@ -19,8 +19,12 @@ from mix_browser import __version__
 from mix_browser.shared.versioning import format_display_version
 
 
-_PREVIOUS_RELEASE_VERSION = "1.2.0"
+_PREVIOUS_RELEASE_VERSION = "1.2.1"
 _RELEASE_HISTORY = (
+    (
+        "1.2.1",
+        "1.2.2",
+    ),
     (
         "1.2.0",
         "1.2.1",
@@ -114,10 +118,19 @@ class VersionUpdatesDialog(QDialog):
     def _current_release_notes(self) -> tuple[str, ...]:
         return (
             self.tr(
-                "Voxel preview lighting is brighter, making model surfaces and details easier to see."
+                "Preferences now show which games each optional name database supports."
             ),
             self.tr(
-                "License information has been clarified to reduce possible confusion between the project's license and third-party component licenses. The 1.2.1 release includes a separate archive of the corresponding VLC source. Future releases will refer to previously published copies of unchanged source archives and other materials that applicable licenses require us to provide separately; updated materials will be published when they change."
+                "Fixed palette selection and navigation: clicks now switch the selected palette, and the mouse wheel follows the displayed order when palettes are grouped by use."
+            ),
+            self.tr(
+                "Fixed clipped content in the Palette Sources preferences tab; it now scrolls when its contents exceed the window."
+            ),
+            self.tr(
+                "Switching to another item now cancels unfinished work for the previous preview, keeping preview processing focused on the current selection."
+            ),
+            self.tr(
+                "Palette data and usage classifications are now cached between launches, reducing repeated scans and first-use preparation."
             ),
         )
 
@@ -162,6 +175,15 @@ class VersionUpdatesDialog(QDialog):
     def _release_history_notes(self, end_version: str) -> tuple[str, ...]:
         if end_version == __version__:
             return self._current_release_notes()
+        if end_version == "1.2.1":
+            return (
+                self.tr(
+                    "Voxel preview lighting is brighter, making model surfaces and details easier to see."
+                ),
+                self.tr(
+                    "License information has been clarified to reduce possible confusion between the project's license and third-party component licenses. The 1.2.1 release includes a separate archive of the corresponding VLC source. Future releases will refer to previously published copies of unchanged source archives and other materials that applicable licenses require us to provide separately; updated materials will be published when they change."
+                ),
+            )
         if end_version == "1.2.0":
             return (
                 self.tr(

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from io import BytesIO
 import struct
 import zlib
 from pathlib import Path
@@ -215,10 +216,16 @@ def read_mix_entry_bytes(
     entry: MixEntry,
     *,
     max_bytes: int = 64 * 1024 * 1024,
+    cancellation_requested: Callable[[], bool] | None = None,
 ) -> bytes | None:
     if entry.size <= 0 or entry.size > max_bytes:
         return None
-    data = read_mix_entry_prefix(archive, entry, max_bytes=max_bytes)
+    data = read_mix_entry_prefix(
+        archive,
+        entry,
+        max_bytes=max_bytes,
+        cancellation_requested=cancellation_requested,
+    )
     return data if data is not None and len(data) == entry.size else None
 
 
@@ -227,6 +234,7 @@ def read_mix_entry_prefix(
     entry: MixEntry,
     *,
     max_bytes: int,
+    cancellation_requested: Callable[[], bool] | None = None,
 ) -> bytes | None:
     if max_bytes < 0 or entry.size < 0:
         return None
@@ -237,7 +245,22 @@ def read_mix_entry_prefix(
     try:
         with archive.path.open("rb") as source:
             source.seek(entry_start)
-            data = source.read(bytes_to_read)
+            if cancellation_requested is None:
+                data = source.read(bytes_to_read)
+            else:
+                buffer = BytesIO()
+                remaining = bytes_to_read
+                while remaining:
+                    if cancellation_requested():
+                        return None
+                    chunk = source.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        return None
+                    buffer.write(chunk)
+                    remaining -= len(chunk)
+                if cancellation_requested():
+                    return None
+                data = buffer.getvalue()
     except OSError:
         return None
     return data if len(data) == bytes_to_read else None

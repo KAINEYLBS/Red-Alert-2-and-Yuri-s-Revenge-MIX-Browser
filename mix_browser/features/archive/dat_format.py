@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Callable
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 
 
@@ -30,14 +32,22 @@ def parse_xcc_dat_contents(
     data: bytes,
     *,
     included_global_groups: frozenset[int] | None = None,
+    cancellation_requested: Callable[[], bool] | None = None,
 ) -> DatContents | None:
-    local_contents = _parse_local_mix_database(data)
+    local_contents = _parse_local_mix_database(data, cancellation_requested)
     if local_contents is not None:
         return local_contents
-    return _parse_global_mix_database(data, included_global_groups)
+    return _parse_global_mix_database(
+        data,
+        included_global_groups,
+        cancellation_requested,
+    )
 
 
-def _parse_local_mix_database(data: bytes) -> DatContents | None:
+def _parse_local_mix_database(
+    data: bytes,
+    cancellation_requested: Callable[[], bool] | None,
+) -> DatContents | None:
     if len(data) < 52 or not data.startswith(LOCAL_MIX_DATABASE_SIGNATURE):
         return None
     count = struct.unpack_from("<I", data, 48)[0]
@@ -47,6 +57,8 @@ def _parse_local_mix_database(data: bytes) -> DatContents | None:
     records: list[DatRecord] = []
     offset = 52
     for _ in range(count):
+        if cancellation_requested is not None and cancellation_requested():
+            raise CancelledError()
         end = data.find(b"\0", offset)
         if end < 0:
             return None
@@ -62,6 +74,7 @@ def _parse_local_mix_database(data: bytes) -> DatContents | None:
 def _parse_global_mix_database(
     data: bytes,
     included_groups: frozenset[int] | None,
+    cancellation_requested: Callable[[], bool] | None,
 ) -> DatContents | None:
     offset = 0
     records: list[DatRecord] = []
@@ -76,6 +89,8 @@ def _parse_global_mix_database(
             return None
         group = f"Database {group_index + 1}"
         for _ in range(count):
+            if cancellation_requested is not None and cancellation_requested():
+                raise CancelledError()
             name, offset = _read_database_string(data, offset)
             description, offset = _read_database_string(data, offset)
             if name is None or description is None:

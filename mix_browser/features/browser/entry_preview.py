@@ -1265,7 +1265,7 @@ class EntryPreviewPane(QWidget):
         self._result: EntryPreviewResult | None = None
         self._frame_index = 0
         self._palette_index = 0
-        self._palette_cycle_order: list[int] = []
+        self._palette_cycle_entries: list[tuple[int, QModelIndex]] = []
         self._palette_display_labels: dict[int, str] = {}
         self._palette_model_indices: dict[int, QModelIndex] = {}
         self._palette_manually_selected = False
@@ -1388,7 +1388,7 @@ class EntryPreviewPane(QWidget):
         self._palette_tree.setItemDelegate(
             _PaletteTreeItemDelegate(self._palette_tree)
         )
-        self._palette_tree.clicked.connect(self._select_palette)
+        self._palette_tree.pressed.connect(self._select_palette)
         self._palette_tree.activated.connect(self._select_palette)
         self._palette_combo.palette_step_requested.connect(self._step_palette)
         self._palette_use_categories_checkbox = QCheckBox(
@@ -2202,8 +2202,7 @@ class EntryPreviewPane(QWidget):
         signal_blocker = QSignalBlocker(self._palette_combo)
         self._palette_model.clear()
         grouped_entries: dict[str, list[tuple[int, str, tuple[str, ...]]]] = {}
-        cycle_order: list[int] = []
-        seen_palette_indices: set[int] = set()
+        cycle_entries: list[tuple[int, QModelIndex]] = []
         palette_display_labels: dict[int, str] = {}
         palette_model_indices: dict[int, QModelIndex] = {}
         selected_item: QStandardItem | None = None
@@ -2251,10 +2250,9 @@ class EntryPreviewPane(QWidget):
                     palette_item = QStandardItem(label)
                     palette_item.setData(index, Qt.ItemDataRole.UserRole)
                     group_item.appendRow(palette_item)
-                    palette_model_indices.setdefault(index, palette_item.index())
-                    if index not in seen_palette_indices:
-                        cycle_order.append(index)
-                        seen_palette_indices.add(index)
+                    item_index = palette_item.index()
+                    palette_model_indices.setdefault(index, item_index)
+                    cycle_entries.append((index, item_index))
                     if index == self._palette_index:
                         selected_item = palette_item
                         selected_label = label
@@ -2278,14 +2276,13 @@ class EntryPreviewPane(QWidget):
                     palette_item = QStandardItem(label)
                     palette_item.setData(index, Qt.ItemDataRole.UserRole)
                     category_item.appendRow(palette_item)
-                    palette_model_indices.setdefault(index, palette_item.index())
-                    if index not in seen_palette_indices:
-                        cycle_order.append(index)
-                        seen_palette_indices.add(index)
-                    if index == self._palette_index:
+                    item_index = palette_item.index()
+                    palette_model_indices.setdefault(index, item_index)
+                    cycle_entries.append((index, item_index))
+                    if index == self._palette_index and selected_item is None:
                         selected_item = palette_item
                         selected_label = label
-        self._palette_cycle_order = cycle_order
+        self._palette_cycle_entries = cycle_entries
         self._palette_display_labels = palette_display_labels
         self._palette_model_indices = palette_model_indices
         self._palette_tree.expandAll()
@@ -2733,26 +2730,43 @@ class EntryPreviewPane(QWidget):
             palette_index,
             str(palette_label or ""),
             close_popup=True,
+            tree_index=index,
         )
 
     def _step_palette(self, step: int) -> None:
-        if not self._palette_cycle_order:
+        entries = self._palette_cycle_entries
+        if not entries or not step:
             return
-        try:
-            current_position = self._palette_cycle_order.index(self._palette_index)
-        except ValueError:
-            current_position = 0
+        current_tree_index = self._palette_tree.currentIndex()
+        current_position = next(
+            (
+                position
+                for position, (_palette_index, tree_index) in enumerate(entries)
+                if tree_index == current_tree_index
+            ),
+            -1,
+        )
+        if current_position < 0:
+            current_position = next(
+                (
+                    position
+                    for position, (palette_index, _tree_index) in enumerate(entries)
+                    if palette_index == self._palette_index
+                ),
+                0,
+            )
         target_position = min(
             max(current_position + step, 0),
-            len(self._palette_cycle_order) - 1,
+            len(entries) - 1,
         )
         if target_position == current_position:
             return
-        palette_index = self._palette_cycle_order[target_position]
+        palette_index, target_tree_index = entries[target_position]
         self._apply_palette_choice(
             palette_index,
             self._palette_display_labels[palette_index],
             close_popup=False,
+            tree_index=target_tree_index,
         )
 
     def _apply_palette_choice(
@@ -2761,6 +2775,7 @@ class EntryPreviewPane(QWidget):
         palette_label: str,
         *,
         close_popup: bool,
+        tree_index: QModelIndex | None = None,
     ) -> None:
         result = self._result
         if (
@@ -2770,7 +2785,8 @@ class EntryPreviewPane(QWidget):
         ):
             return
         self._palette_combo.set_display_text(palette_label)
-        tree_index = self._palette_model_indices.get(palette_index)
+        if tree_index is None or not tree_index.isValid():
+            tree_index = self._palette_model_indices.get(palette_index)
         if tree_index is not None and tree_index.isValid():
             self._palette_tree.setCurrentIndex(tree_index)
             self._palette_tree.selectionModel().select(

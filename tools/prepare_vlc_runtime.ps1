@@ -1,11 +1,13 @@
 $ErrorActionPreference = "Stop"
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$runtimeRoot = Join-Path $projectRoot ".runtime"
+$temporaryRoot = Join-Path $projectRoot "temp"
+$runtimeRoot = Join-Path $temporaryRoot "runtime"
+$downloadRoot = Join-Path $temporaryRoot "cache\vlc-runtime"
 $target = Join-Path $runtimeRoot "vlc"
 $version = "3.0.24"
 $archiveName = "vlc-$version-win64.zip"
-$archivePath = Join-Path $runtimeRoot $archiveName
+$archivePath = Join-Path $downloadRoot $archiveName
 $runtimeExtractionDirectory = Join-Path $runtimeRoot "vlc-$version"
 $expectedSha256 = "fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323"
 $downloadBase = "https://mirror.nju.edu.cn/videolan-ftp/vlc/$version/win64"
@@ -18,7 +20,7 @@ if (Test-Path -LiteralPath $target) {
         throw "The existing VLC runtime directory is incomplete or has a different version: $target"
     }
 } else {
-    New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
+    New-Item -ItemType Directory -Force -Path $runtimeRoot, $downloadRoot | Out-Null
     if (-not (Test-Path -LiteralPath $archivePath)) {
         Write-Host "Downloading the official VLC $version 64-bit runtime archive..."
         Invoke-WebRequest -UseBasicParsing -TimeoutSec 600 "$downloadBase/$archiveName" -OutFile $archivePath
@@ -51,4 +53,4 @@ $pluginCache = Join-Path $pluginDirectory "plugins.dat"
 if (-not (Test-Path -LiteralPath $pluginCache -PathType Leaf) -or (Get-Item -LiteralPath $pluginCache).Length -le 24) {
     throw "VLC plugin cache generation did not produce a populated cache: $pluginCache"
 }
-Write-Host "VLC $version runtime prepared at .runtime\vlc." -ForegroundColor Green
+Write-Host "VLC $version runtime prepared at temp\runtime\vlc." -ForegroundColor Green

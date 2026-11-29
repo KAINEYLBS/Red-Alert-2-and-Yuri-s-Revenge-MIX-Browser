@@ -2,7 +2,7 @@
 
 The Windows package contains PySide6 6.11.1, shiboken6 6.11.1, and Qt 6.11.1 under the LGPL-3.0-only distribution option. It includes the full LGPL text at `licenses/Qt/LGPL-3.0-only.txt`; the Qt DLLs and plugins remain separate files under `_internal/PySide6` and can be replaced with compatible builds.
 
-The shipped Qt components include QtCore, QtGui, QtNetwork, QtOpenGL, QtOpenGLWidgets, QtSvg, and QtWidgets, plus the Windows, ICO, and modern Windows style plugins. Their Qt 6.11.1 source tag and `qt_attribution.json` files are at [qtbase v6.11.1](https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.11.1). PySide and shiboken sources are at [pyside-setup 6.11.1](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=6.11.1). Qt for Python's attribution catalogue is at [Qt for Python licenses](https://doc.qt.io/qtforpython-6/licenses.html).
+The shipped Qt components include QtCore, QtGui, QtNetwork, QtOpenGL, QtOpenGLWidgets, QtSvg, and QtWidgets, plus the Windows, ICO, and modern Windows style plugins. Qt and its attribution files are at [qtbase v6.11.1](https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.11.1); QtSvg is at [qtsvg v6.11.1](https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v6.11.1). PySide and shiboken sources are at [pyside-setup 6.11.1](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=6.11.1). Qt for Python's attribution catalogue is at [Qt for Python licenses](https://doc.qt.io/qtforpython-6/licenses.html).
 
 These third-party components are used by the shipped Qt modules:
 

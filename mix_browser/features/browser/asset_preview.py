@@ -134,6 +134,77 @@ _THEATER_LETTER_TO_CODE = {
 _PaletteCancellationSignal = Event | Callable[[], bool] | None
 
 
+def _check_preview_cancellation(
+    cancellation_event: _PaletteCancellationSignal,
+) -> None:
+    if cancellation_event is None:
+        return
+    is_cancelled = (
+        cancellation_event()
+        if callable(cancellation_event)
+        else cancellation_event.is_set()
+    )
+    if is_cancelled:
+        raise CancelledError()
+
+
+def _cancellation_callback(
+    cancellation_event: _PaletteCancellationSignal,
+) -> Callable[[], bool] | None:
+    if isinstance(cancellation_event, Event):
+        return cancellation_event.is_set
+    return cancellation_event
+
+
+def _read_preview_mix_entry_bytes(
+    archive: MixArchiveIndex,
+    entry: MixEntry,
+    *,
+    max_bytes: int,
+    cancellation_event: _PaletteCancellationSignal,
+) -> bytes | None:
+    _check_preview_cancellation(cancellation_event)
+    data = read_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=max_bytes,
+        cancellation_requested=_cancellation_callback(cancellation_event),
+    )
+    _check_preview_cancellation(cancellation_event)
+    return data
+
+
+def _read_preview_path_bytes(
+    path: Path,
+    *,
+    max_bytes: int,
+    cancellation_event: _PaletteCancellationSignal,
+) -> bytes | None:
+    _check_preview_cancellation(cancellation_event)
+    try:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return None
+        if cancellation_event is None:
+            return path.read_bytes()
+        buffer = io.BytesIO()
+        with path.open("rb") as source:
+            remaining = size
+            while remaining:
+                _check_preview_cancellation(cancellation_event)
+                chunk = source.read(min(256 * 1024, remaining))
+                if not chunk:
+                    return None
+                buffer.write(chunk)
+                remaining -= len(chunk)
+        _check_preview_cancellation(cancellation_event)
+        return buffer.getvalue() if buffer.tell() == size else None
+    except OSError:
+        return None
+
+
 # @arch mix-browser.indexed-frame model | en: Stores palette-indexed pixels and empty-frame state for one decoded image frame | zh: 保存单个解码图像帧的色盘索引像素与空帧状态
 @dataclass(frozen=True)
 class IndexedFrame:
@@ -160,6 +231,9 @@ class _GameArtRuleIndex:
     references: dict[str, tuple[dict[str, str], ...]]
     variants: dict[tuple[str, str], tuple[tuple[str, dict[str, str]], ...]]
     linked_palettes: dict[str, tuple[str, ...]]
+
+
+_EMPTY_GAME_ART_RULE_INDEX = _GameArtRuleIndex({}, {}, {})
 
 
 # @arch mix-browser.palette-selection-stage model | en: Defines a palette selection stage and its visible matching rules | zh: 定义色盘选择阶段及其展示的匹配规则
@@ -265,6 +339,8 @@ _GAME_PALETTE_GENERATIONS: dict[str, int] = {}
 _GAME_PALETTE_SCHEDULED: set[str] = set()
 _GAME_PALETTE_CACHE_LOCK = RLock()
 _GAME_PALETTE_DISK_CACHE_VERSION = 10
+_GAME_ART_RULE_INDEX_DISK_CACHE_VERSION = 1
+_PALETTE_USE_CATEGORY_DISK_CACHE_VERSION = 1
 _GAME_ART_RULE_INDEX_CACHE: dict[
     int,
     tuple[dict[str, dict[str, str]], _GameArtRuleIndex],
@@ -351,7 +427,9 @@ def load_entry_preview(
     palette_library: tuple[PaletteLibraryRule, ...] = (),
     include_game_palettes: bool = True,
     palette_context: tuple[str, ...] = (),
+    cancellation_event: _PaletteCancellationSignal = None,
 ) -> EntryPreviewResult:
+    _check_preview_cancellation(cancellation_event)
     if not is_previewable_file(entry.name or "", entry.file_type):
         return EntryPreviewResult(
             "message",
@@ -386,6 +464,7 @@ def load_entry_preview(
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
             palette_context=palette_context,
+            cancellation_event=cancellation_event,
         )
         return _defer_game_palette_notice(
             result,
@@ -393,7 +472,7 @@ def load_entry_preview(
             include_game_palettes,
         )
     if asset_type == "pcx":
-        return _load_pcx_preview(archive, entry)
+        return _load_pcx_preview(archive, entry, cancellation_event)
     if asset_type in {"vxl", "hva"}:
         result = _load_vxl_preview(
             archive,
@@ -404,6 +483,7 @@ def load_entry_preview(
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
             palette_context=palette_context,
+            cancellation_event=cancellation_event,
         )
         return _defer_game_palette_notice(
             result,
@@ -411,13 +491,18 @@ def load_entry_preview(
             include_game_palettes,
         )
     if asset_type == "pal":
-        return _load_palette_preview(archive, entry)
+        return _load_palette_preview(archive, entry, cancellation_event)
     if asset_type == "dat":
-        return _load_dat_preview(archive, entry)
+        return _load_dat_preview(archive, entry, cancellation_event)
     if asset_type in {"wav", "bik", "bk2", "bink"}:
-        return _load_media_preview(archive, entry, asset_type)
+        return _load_media_preview(archive, entry, asset_type, cancellation_event)
 
-    document = load_document_preview(archive, entry)
+    document = load_document_preview(
+        archive,
+        entry,
+        cancellation_requested=_cancellation_callback(cancellation_event),
+    )
+    _check_preview_cancellation(cancellation_event)
     return EntryPreviewResult(
         "document",
         message=document.message,
@@ -428,20 +513,27 @@ def load_entry_preview(
 def _load_dat_preview(
     archive: MixArchiveIndex,
     entry: MixEntry,
+    cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
+    _check_preview_cancellation(cancellation_event)
     if entry.size > _MAX_DAT_PREVIEW_BYTES:
         return EntryPreviewResult(
             "message",
             message=QCoreApplication.translate("EntryPreviewPane", 'DAT preview is limited to 64 MiB.'),
         )
-    data = read_mix_entry_bytes(
+    data = _read_preview_mix_entry_bytes(
         archive,
         entry,
         max_bytes=_MAX_DAT_PREVIEW_BYTES,
+        cancellation_event=cancellation_event,
     )
     if data is None:
         return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'The DAT file could not be read.'))
-    contents = parse_xcc_dat_contents(data)
+    contents = parse_xcc_dat_contents(
+        data,
+        cancellation_requested=_cancellation_callback(cancellation_event),
+    )
+    _check_preview_cancellation(cancellation_event)
     if contents is None:
         return EntryPreviewResult(
             "message",
@@ -465,7 +557,9 @@ def load_path_preview(
     palette_library: tuple[PaletteLibraryRule, ...] = (),
     include_game_palettes: bool = True,
     palette_context: tuple[str, ...] = (),
+    cancellation_event: _PaletteCancellationSignal = None,
 ) -> EntryPreviewResult:
+    _check_preview_cancellation(cancellation_event)
     if not is_previewable_file(path.name):
         return EntryPreviewResult(
             "message",
@@ -476,11 +570,13 @@ def load_path_preview(
         )
 
     try:
+        _check_preview_cancellation(cancellation_event)
         metadata = path.stat()
         if not path.is_file():
             return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'This entry is not a regular file.'))
         with path.open("rb") as source:
             prefix = source.read(128)
+        _check_preview_cancellation(cancellation_event)
     except OSError as exc:
         return EntryPreviewResult(
             "message",
@@ -505,6 +601,7 @@ def load_path_preview(
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
         palette_context=palette_context or tuple(path.parent.parts),
+        cancellation_event=cancellation_event,
     )
     if result.kind in {"image", "model"} and file_type and file_type.casefold() in {
         "shp",
@@ -512,7 +609,7 @@ def load_path_preview(
         "vxl",
         "hva",
     }:
-        sibling_palettes = _load_sibling_palettes(path)
+        sibling_palettes = _load_sibling_palettes(path, cancellation_event)
         palette_entry = (
             replace(entry, name=f"{path.stem}.vxl", file_type="VXL")
             if file_type.casefold() == "hva"
@@ -530,6 +627,7 @@ def load_path_preview(
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
             palette_context=palette_context or tuple(path.parent.parts),
+            cancellation_event=cancellation_event,
         )
     return _defer_game_palette_notice(
         result,
@@ -616,7 +714,7 @@ def load_path_palette_update(
     return _add_palette_sources(
         result,
         entry,
-        sibling_palettes=_load_sibling_palettes(path),
+        sibling_palettes=_load_sibling_palettes(path, cancellation_event),
         palette_directory=palette_directory,
         palette_theater=palette_theater,
         xcc_names_enabled=xcc_names_enabled,
@@ -660,7 +758,11 @@ def indexed_frame_image(
     return image
 
 
-def decode_pcx(data: bytes) -> tuple[QImage, int, int]:
+def decode_pcx(
+    data: bytes,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> tuple[QImage, int, int]:
+    _check_preview_cancellation(cancellation_event)
     if len(data) < 128 or data[0] != 0x0A or data[2] != 1:
         raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The PCX header is invalid or unsupported.'))
     version = data[1]
@@ -700,7 +802,11 @@ def decode_pcx(data: bytes) -> tuple[QImage, int, int]:
     raster = bytearray(decoded_size)
     input_offset = 128
     output_offset = 0
+    next_cancellation_check = 64 * 1024
     while output_offset < decoded_size:
+        if output_offset >= next_cancellation_check:
+            _check_preview_cancellation(cancellation_event)
+            next_cancellation_check = output_offset + 64 * 1024
         if input_offset >= encoded_end:
             raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The PCX image data is incomplete.'))
         value = data[input_offset]
@@ -722,6 +828,8 @@ def decode_pcx(data: bytes) -> tuple[QImage, int, int]:
         stride = width * 4
         rgba = bytearray(stride * height)
         for y in range(height):
+            if y & 0x1F == 0:
+                _check_preview_cancellation(cancellation_event)
             source = y * pixel_bytes_per_row
             target = y * stride
             red = raster[source : source + bytes_per_line]
@@ -741,6 +849,8 @@ def decode_pcx(data: bytes) -> tuple[QImage, int, int]:
     index_stride = (width + 3) & ~3
     indexes = bytearray(index_stride * height)
     for y in range(height):
+        if y & 0x1F == 0:
+            _check_preview_cancellation(cancellation_event)
         row_start = y * pixel_bytes_per_row
         for x in range(width):
             if bits_per_plane == 8:
@@ -758,6 +868,8 @@ def decode_pcx(data: bytes) -> tuple[QImage, int, int]:
 
     compact_indexes = bytearray(width * height)
     for y in range(height):
+        if y & 0x1F == 0:
+            _check_preview_cancellation(cancellation_event)
         compact_indexes[y * width : (y + 1) * width] = indexes[
             y * index_stride : y * index_stride + width
         ]
@@ -821,7 +933,11 @@ def decode_westwood_palette(data: bytes) -> tuple[tuple[int, int, int], ...]:
 
 
 # @arch mix-browser-shp-ts-decoder utility | en: Decodes TS/RA2 SHP animation frames | zh: 解码 TS/RA2 SHP 动画帧
-def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
+def decode_shp_ts(
+    data: bytes,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> tuple[int, int, tuple[IndexedFrame, ...]]:
+    _check_preview_cancellation(cancellation_event)
     if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0:
         raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The file is not a supported TS/RA2 SHP sprite.'))
     canvas_width, canvas_height, frame_count = struct.unpack_from("<HHH", data, 2)
@@ -838,6 +954,7 @@ def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
 
     headers: list[tuple[int, int, int, int, int, int]] = []
     for index in range(frame_count):
+        _check_preview_cancellation(cancellation_event)
         offset = 8 + index * 24
         x, y, width, height = struct.unpack_from("<HHHH", data, offset)
         compression = data[offset + 8]
@@ -861,6 +978,7 @@ def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
     frames = []
     total_pixels = 0
     for x, y, width, height, compression, frame_offset in headers:
+        _check_preview_cancellation(cancellation_event)
         if not frame_offset or width == 0 or height == 0:
             frames.append(
                 IndexedFrame(
@@ -880,6 +998,8 @@ def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
         frame_pixels = bytearray(width * height)
         cursor = 0
         for row in range(height):
+            if row & 0x1F == 0:
+                _check_preview_cancellation(cancellation_event)
             row_start = row * width
             if compression in {0, 1}:
                 if cursor + width > len(frame_data):
@@ -926,6 +1046,8 @@ def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
         copy_width = max(0, min(width, canvas_width - x))
         copy_height = max(0, min(height, canvas_height - y))
         for row in range(copy_height):
+            if row & 0x1F == 0:
+                _check_preview_cancellation(cancellation_event)
             source_start = row * width
             target_start = (y + row) * canvas_width + x
             canvas[target_start : target_start + copy_width] = frame_pixels[
@@ -936,7 +1058,11 @@ def decode_shp_ts(data: bytes) -> tuple[int, int, tuple[IndexedFrame, ...]]:
 
 
 # @arch mix-browser.hva-decoder utility | en: Decodes bounded HVA frame matrices and named limb sections | zh: 解码受限大小的 HVA 帧矩阵与命名部件区段
-def decode_hva(data: bytes) -> HvaAnimation:
+def decode_hva(
+    data: bytes,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> HvaAnimation:
+    _check_preview_cancellation(cancellation_event)
     if len(data) < 24:
         raise ValueError(QCoreApplication.translate("EntryPreviewPane", "The HVA header is invalid."))
     frame_count, limb_count = struct.unpack_from("<II", data, 16)
@@ -962,6 +1088,7 @@ def decode_hva(data: bytes) -> HvaAnimation:
     frames: list[tuple[tuple[float, ...], ...]] = []
     offset = names_end
     for _frame in range(frame_count):
+        _check_preview_cancellation(cancellation_event)
         frame_matrices = []
         for _limb in range(limb_count):
             matrix = struct.unpack_from("<12f", data, offset)
@@ -1017,7 +1144,12 @@ def _centered_hva_transform(
     )
 
 
-def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
+def decode_vxl(
+    data: bytes,
+    hva_data: bytes | None = None,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> VoxelModel:
+    _check_preview_cancellation(cancellation_event)
     if len(data) < _VXL_FIXED_HEADER_SIZE or not data[:16].startswith(b"Voxel Animation"):
         raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The VXL header is invalid.'))
     limb_count = struct.unpack_from("<I", data, 20)[0]
@@ -1053,6 +1185,7 @@ def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
     limb_ranges: list[tuple[int, int]] = []
 
     for limb_index in range(limb_count):
+        _check_preview_cancellation(cancellation_event)
         header = _VXL_FIXED_HEADER_SIZE + limb_index * _VXL_LIMB_HEADER_SIZE
         limb_name = (
             data[header : header + 16]
@@ -1080,6 +1213,7 @@ def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
             starts = struct.unpack_from(f"<{columns}i", data, table)
             ends = struct.unpack_from(f"<{columns}i", data, table + columns * 4)
             for column, (relative_start, relative_end) in enumerate(zip(starts, ends, strict=True)):
+                _check_preview_cancellation(cancellation_event)
                 if relative_start == -1:
                     continue
                 if relative_start < 0 or relative_end < relative_start or voxel_data + relative_end >= body_end:
@@ -1120,12 +1254,18 @@ def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
                 origin = (min_x, min_y, min_z)
                 voxel_size = tuple(extents[axis] / (size_x, size_y, size_z)[axis] for axis in range(3))
 
-            occupied = {(x, y, z) for x, y, z, _color in limb_points}
+            occupied = set()
+            for point_index, (x, y, z, _color) in enumerate(limb_points):
+                if point_index & 0x3FF == 0:
+                    _check_preview_cancellation(cancellation_event)
+                occupied.add((x, y, z))
             first_vertex = len(vertices) // 7
             normal_sign = -1.0 if safe_scale < 0 else 1.0
             limb_min = [float("inf"), float("inf"), float("inf")]
             limb_max = [float("-inf"), float("-inf"), float("-inf")]
-            for x, y, z, color in limb_points:
+            for point_index, (x, y, z, color) in enumerate(limb_points):
+                if point_index & 0x3FF == 0:
+                    _check_preview_cancellation(cancellation_event)
                 coordinates = (x, y, z)
                 center = tuple(
                     (origin[axis] + coordinates[axis] + 0.5) * safe_scale
@@ -1176,7 +1316,7 @@ def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
     if not voxel_count or not face_count:
         raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The VXL file contains no renderable voxel surfaces.'))
 
-    hva = decode_hva(hva_data) if hva_data is not None else None
+    hva = decode_hva(hva_data, cancellation_event) if hva_data is not None else None
     if hva is not None:
         vxl_names = tuple(name for name, _bounds, _translation_scale in limb_records)
         name_to_hva_index = {name.casefold(): index for index, name in enumerate(hva.limb_names)}
@@ -1213,6 +1353,7 @@ def decode_vxl(data: bytes, hva_data: bytes | None = None) -> VoxelModel:
     transformed_max = [float("-inf"), float("-inf"), float("-inf")]
     frame_bounds: list[tuple[float, float, float, float, float, float]] = []
     for frame in scaled_hva_frames:
+        _check_preview_cancellation(cancellation_event)
         frame_min = [float("inf"), float("inf"), float("inf")]
         frame_max = [float("-inf"), float("-inf"), float("-inf")]
         for limb_index, (_name, limb_bounds, _translation_scale) in enumerate(limb_records):
@@ -1274,12 +1415,18 @@ def _load_shp_preview(
     community_names_enabled: bool,
     palette_library: tuple[PaletteLibraryRule, ...],
     palette_context: tuple[str, ...],
+    cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
-    data = read_mix_entry_bytes(archive, entry, max_bytes=_MAX_IMAGE_BYTES)
+    data = _read_preview_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=_MAX_IMAGE_BYTES,
+        cancellation_event=cancellation_event,
+    )
     if data is None:
         return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'The SHP sprite is too large or could not be read.'))
     try:
-        canvas_width, canvas_height, frames = decode_shp_ts(data)
+        canvas_width, canvas_height, frames = decode_shp_ts(data, cancellation_event)
     except (ValueError, struct.error) as exc:
         return EntryPreviewResult("message", message=str(exc))
     result = EntryPreviewResult(
@@ -1302,15 +1449,25 @@ def _load_shp_preview(
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
         palette_context=palette_context,
+        cancellation_event=cancellation_event,
     )
 
 
-def _load_pcx_preview(archive: MixArchiveIndex, entry: MixEntry) -> EntryPreviewResult:
-    data = read_mix_entry_bytes(archive, entry, max_bytes=_MAX_IMAGE_BYTES)
+def _load_pcx_preview(
+    archive: MixArchiveIndex,
+    entry: MixEntry,
+    cancellation_event: _PaletteCancellationSignal,
+) -> EntryPreviewResult:
+    data = _read_preview_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=_MAX_IMAGE_BYTES,
+        cancellation_event=cancellation_event,
+    )
     if data is None:
         return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'The PCX image is too large or could not be read.'))
     try:
-        image, width, height = decode_pcx(data)
+        image, width, height = decode_pcx(data, cancellation_event)
     except (ValueError, struct.error) as exc:
         return EntryPreviewResult("message", message=str(exc))
     return EntryPreviewResult(
@@ -1322,8 +1479,17 @@ def _load_pcx_preview(archive: MixArchiveIndex, entry: MixEntry) -> EntryPreview
     )
 
 
-def _load_palette_preview(archive: MixArchiveIndex, entry: MixEntry) -> EntryPreviewResult:
-    data = read_mix_entry_bytes(archive, entry, max_bytes=64 * 1024)
+def _load_palette_preview(
+    archive: MixArchiveIndex,
+    entry: MixEntry,
+    cancellation_event: _PaletteCancellationSignal,
+) -> EntryPreviewResult:
+    data = _read_preview_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=64 * 1024,
+        cancellation_event=cancellation_event,
+    )
     if data is None:
         return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'The PAL file could not be read.'))
     try:
@@ -1354,7 +1520,9 @@ def _load_vxl_preview(
     community_names_enabled: bool,
     palette_library: tuple[PaletteLibraryRule, ...],
     palette_context: tuple[str, ...],
+    cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
+    _check_preview_cancellation(cancellation_event)
     requested_suffix = Path(entry.name or "").suffix.casefold()
     loose_source = _loose_asset_source(archive, entry)
     if requested_suffix == ".hva":
@@ -1367,8 +1535,18 @@ def _load_vxl_preview(
                     "A matching VXL model was not found in the same source as this HVA file.",
                 ),
             )
-        data = _read_voxel_source(archive, vxl_source, _MAX_IMAGE_BYTES)
-        hva_data = _read_voxel_source(archive, entry if loose_source is None else loose_source, _MAX_HVA_BYTES)
+        data = _read_voxel_source(
+            archive,
+            vxl_source,
+            _MAX_IMAGE_BYTES,
+            cancellation_event,
+        )
+        hva_data = _read_voxel_source(
+            archive,
+            entry if loose_source is None else loose_source,
+            _MAX_HVA_BYTES,
+            cancellation_event,
+        )
         if hva_data is None:
             return EntryPreviewResult(
                 "message",
@@ -1383,7 +1561,12 @@ def _load_vxl_preview(
             else replace(entry, name=vxl_source.name, file_type="VXL")
         )
     else:
-        data = read_mix_entry_bytes(archive, entry, max_bytes=_MAX_IMAGE_BYTES)
+        data = _read_preview_mix_entry_bytes(
+            archive,
+            entry,
+            max_bytes=_MAX_IMAGE_BYTES,
+            cancellation_event=cancellation_event,
+        )
         hva_data = None
         voxel_entry = entry
     if data is None:
@@ -1395,7 +1578,7 @@ def _load_vxl_preview(
             "No matching HVA file was found or could be read; showing static VXL geometry.",
         )
     try:
-        model = decode_vxl(data, hva_data)
+        model = decode_vxl(data, hva_data, cancellation_event)
     except (ValueError, struct.error, OverflowError) as exc:
         return EntryPreviewResult("message", message=str(exc))
     if requested_suffix == ".hva" and hva_data is None:
@@ -1430,6 +1613,7 @@ def _load_vxl_preview(
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
         palette_context=palette_context,
+        cancellation_event=cancellation_event,
     )
 
 
@@ -1487,23 +1671,34 @@ def _read_voxel_source(
     archive: MixArchiveIndex,
     source: MixEntry | Path,
     max_bytes: int,
+    cancellation_event: _PaletteCancellationSignal,
 ) -> bytes | None:
     if isinstance(source, MixEntry):
-        return read_mix_entry_bytes(archive, source, max_bytes=max_bytes)
-    try:
-        if not source.is_file() or source.stat().st_size > max_bytes:
-            return None
-        return source.read_bytes()
-    except OSError:
-        return None
+        return _read_preview_mix_entry_bytes(
+            archive,
+            source,
+            max_bytes=max_bytes,
+            cancellation_event=cancellation_event,
+        )
+    return _read_preview_path_bytes(
+        source,
+        max_bytes=max_bytes,
+        cancellation_event=cancellation_event,
+    )
 
 
 def _load_media_preview(
     archive: MixArchiveIndex,
     entry: MixEntry,
     asset_type: str,
+    cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
-    data = read_mix_entry_bytes(archive, entry, max_bytes=_MAX_MEDIA_BYTES)
+    data = _read_preview_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=_MAX_MEDIA_BYTES,
+        cancellation_event=cancellation_event,
+    )
     if data is None:
         return EntryPreviewResult(
             "message",
@@ -1542,15 +1737,25 @@ def _load_media_preview(
     )
 
 
-def _load_archive_palettes(archive: MixArchiveIndex, current_entry: MixEntry) -> tuple[PaletteOption, ...]:
+def _load_archive_palettes(
+    archive: MixArchiveIndex,
+    current_entry: MixEntry,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> tuple[PaletteOption, ...]:
     palettes = []
     for entry in archive.entries:
+        _check_preview_cancellation(cancellation_event)
         if entry.file_id == current_entry.file_id:
             continue
         suffix = Path(entry.name or "").suffix.casefold()
         if suffix != ".pal" and (entry.file_type or "").casefold() != "pal":
             continue
-        data = read_mix_entry_bytes(archive, entry, max_bytes=64 * 1024)
+        data = _read_preview_mix_entry_bytes(
+            archive,
+            entry,
+            max_bytes=64 * 1024,
+            cancellation_event=cancellation_event,
+        )
         if data is None:
             continue
         try:
@@ -1574,17 +1779,27 @@ def _load_archive_palettes(archive: MixArchiveIndex, current_entry: MixEntry) ->
     return tuple(palettes)
 
 
-def _load_sibling_palettes(path: Path) -> tuple[PaletteOption, ...]:
+def _load_sibling_palettes(
+    path: Path,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> tuple[PaletteOption, ...]:
     palettes = []
     try:
         siblings = path.parent.iterdir()
         for candidate in siblings:
+            _check_preview_cancellation(cancellation_event)
             if candidate.suffix.casefold() != ".pal" or candidate == path:
                 continue
             try:
                 if not candidate.is_file() or candidate.stat().st_size > 64 * 1024:
                     continue
-                data = candidate.read_bytes()
+                data = _read_preview_path_bytes(
+                    candidate,
+                    max_bytes=64 * 1024,
+                    cancellation_event=cancellation_event,
+                )
+                if data is None:
+                    continue
                 colors = decode_westwood_palette(data)
             except (OSError, UnicodeError, ValueError, struct.error):
                 continue
@@ -1606,14 +1821,21 @@ def _load_sibling_palettes(path: Path) -> tuple[PaletteOption, ...]:
 
 def _load_palette_library(
     rules: tuple[PaletteLibraryRule, ...],
+    cancellation_event: _PaletteCancellationSignal = None,
 ) -> tuple[PaletteOption, ...]:
     palettes = []
     for rule in rules:
+        _check_preview_cancellation(cancellation_event)
         path = rule.path.expanduser()
         try:
-            if not path.is_file() or path.stat().st_size > 64 * 1024:
+            data = _read_preview_path_bytes(
+                path,
+                max_bytes=64 * 1024,
+                cancellation_event=cancellation_event,
+            )
+            if data is None:
                 continue
-            colors = decode_westwood_palette(path.read_bytes())
+            colors = decode_westwood_palette(data)
         except (OSError, UnicodeError, ValueError, struct.error):
             continue
         palettes.append(
@@ -1648,14 +1870,15 @@ def _add_palette_sources(
     ] | None = None,
     palette_context: tuple[str, ...] = (),
 ) -> EntryPreviewResult:
+    _check_preview_cancellation(cancellation_event)
     custom_palettes = (
         custom_palette_options
         if custom_palette_options is not None
-        else _load_palette_library(palette_library)
+        else _load_palette_library(palette_library, cancellation_event)
     )
     palettes: list[PaletteOption] = list(custom_palettes)
     if archive is not None:
-        palettes.extend(_load_archive_palettes(archive, entry))
+        palettes.extend(_load_archive_palettes(archive, entry, cancellation_event))
     palettes.extend(sibling_palettes)
     art_rules: dict[str, dict[str, str]] = {}
     if palette_directory is not None:
@@ -1670,6 +1893,7 @@ def _add_palette_sources(
     gray = _grayscale_palette()
     palettes.append(gray)
 
+    _check_preview_cancellation(cancellation_event)
     palette_use_categories = _palette_use_categories(art_rules)
     palettes = [
         replace(
@@ -1682,6 +1906,7 @@ def _add_palette_sources(
         for palette in palettes
     ]
 
+    _check_preview_cancellation(cancellation_event)
     unique: dict[tuple[object, ...], PaletteOption] = {}
     for palette in palettes:
         if palette.group == "custom":
@@ -2191,15 +2416,7 @@ def _palette_basename_matches(palette_name: str, expected_name: str) -> bool:
 def _check_palette_cancellation(
     cancellation_event: _PaletteCancellationSignal,
 ) -> None:
-    if cancellation_event is None:
-        return
-    is_cancelled = (
-        cancellation_event()
-        if callable(cancellation_event)
-        else cancellation_event.is_set()
-    )
-    if is_cancelled:
-        raise CancelledError()
+    _check_preview_cancellation(cancellation_event)
 
 
 def _normalized_palette_directory(directory: Path) -> Path:
@@ -2219,9 +2436,150 @@ def _palette_catalog_cache_path(directory_key: str) -> Path:
     return user_data_directory() / "cache" / "palette-catalog" / f"{digest}.json"
 
 
+def _parse_persisted_palette_use_categories(
+    value: object,
+) -> dict[str, tuple[str, ...]] | None:
+    if not isinstance(value, dict) or not value:
+        return None
+
+    categories_by_name: dict[str, set[str]] = {}
+    for raw_name, raw_categories in value.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_categories, list):
+            return None
+        name = Path(raw_name).name.casefold()
+        if not name or not raw_categories or any(
+            not isinstance(category, str)
+            or category not in _PALETTE_USE_CATEGORY_ORDER
+            for category in raw_categories
+        ):
+            return None
+        categories_by_name.setdefault(name, set()).update(raw_categories)
+
+    return {
+        name: tuple(
+            category
+            for category in _PALETTE_USE_CATEGORY_ORDER
+            if category in categories
+        )
+        for name, categories in categories_by_name.items()
+    }
+
+
+def _parse_persisted_game_art_rule_index(
+    value: object,
+    art_rules: dict[str, dict[str, str]],
+) -> _GameArtRuleIndex | None:
+    if not isinstance(value, dict):
+        return None
+    raw_references = value.get("references")
+    raw_variants = value.get("variants")
+    raw_linked_palettes = value.get("linked_palettes")
+    if (
+        not isinstance(raw_references, dict)
+        or not isinstance(raw_variants, list)
+        or not isinstance(raw_linked_palettes, dict)
+    ):
+        return None
+
+    references: dict[str, tuple[dict[str, str], ...]] = {}
+    for stem, raw_sections in raw_references.items():
+        if (
+            not isinstance(stem, str)
+            or not isinstance(raw_sections, list)
+            or any(
+                not isinstance(section, str) or section not in art_rules
+                for section in raw_sections
+            )
+        ):
+            return None
+        references[stem] = tuple(art_rules[section] for section in raw_sections)
+
+    variants: dict[
+        tuple[str, str], tuple[tuple[str, dict[str, str]], ...]
+    ] = {}
+    for raw_variant in raw_variants:
+        if (
+            not isinstance(raw_variant, list)
+            or len(raw_variant) != 3
+            or not isinstance(raw_variant[0], str)
+            or not isinstance(raw_variant[1], str)
+            or not isinstance(raw_variant[2], list)
+        ):
+            return None
+        signature = (raw_variant[0], raw_variant[1])
+        if signature in variants:
+            return None
+        candidates = []
+        for raw_candidate in raw_variant[2]:
+            if (
+                not isinstance(raw_candidate, list)
+                or len(raw_candidate) != 2
+                or not isinstance(raw_candidate[0], str)
+                or not isinstance(raw_candidate[1], str)
+                or raw_candidate[1] not in art_rules
+            ):
+                return None
+            candidates.append((raw_candidate[0], art_rules[raw_candidate[1]]))
+        variants[signature] = tuple(candidates)
+
+    linked_palettes: dict[str, tuple[str, ...]] = {}
+    for stem, raw_names in raw_linked_palettes.items():
+        if (
+            not isinstance(stem, str)
+            or not isinstance(raw_names, list)
+            or any(not isinstance(name, str) for name in raw_names)
+        ):
+            return None
+        linked_palettes[stem] = tuple(raw_names)
+
+    return _GameArtRuleIndex(references, variants, linked_palettes)
+
+
+def _serialize_game_art_rule_index(
+    index: _GameArtRuleIndex,
+    art_rules: dict[str, dict[str, str]],
+) -> dict[str, object] | None:
+    section_by_rule_id = {
+        id(section_rules): section
+        for section, section_rules in art_rules.items()
+    }
+
+    def section_name(section_rules: dict[str, str]) -> str | None:
+        return section_by_rule_id.get(id(section_rules))
+
+    references: dict[str, list[str]] = {}
+    for stem, section_rules in index.references.items():
+        sections = [section_name(rules) for rules in section_rules]
+        if any(section is None for section in sections):
+            return None
+        references[stem] = [section for section in sections if section is not None]
+
+    variants = []
+    for (prefix, suffix), candidates in index.variants.items():
+        serialized_candidates = []
+        for candidate_stem, section_rules in candidates:
+            section = section_name(section_rules)
+            if section is None:
+                return None
+            serialized_candidates.append([candidate_stem, section])
+        variants.append([prefix, suffix, serialized_candidates])
+
+    return {
+        "references": references,
+        "variants": variants,
+        "linked_palettes": {
+            stem: list(names)
+            for stem, names in index.linked_palettes.items()
+        },
+    }
+
+
 def _read_persisted_palette_catalog(
     directory_key: str,
-) -> tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]] | None:
+) -> tuple[
+    tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]],
+    bool,
+] | None:
     cache_path = _palette_catalog_cache_path(directory_key)
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -2267,7 +2625,36 @@ def _read_persisted_palette_catalog(
             for section, fields in raw_rules.items()
             if isinstance(fields, dict)
         }
-        return tuple(palettes), rules
+        rule_index_cached = False
+        use_categories_cached = False
+        if (
+            rules
+            and payload.get("game_art_rule_index_version")
+            == _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
+        ):
+            rule_index = _parse_persisted_game_art_rule_index(
+                payload.get("game_art_rule_index"),
+                rules,
+            )
+            if rule_index is not None:
+                _cache_game_art_rule_index(rules, rule_index)
+                rule_index_cached = True
+        if (
+            rules
+            and payload.get("palette_use_categories_version")
+            == _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION
+        ):
+            use_categories = _parse_persisted_palette_use_categories(
+                payload.get("palette_use_categories")
+            )
+            if use_categories is not None:
+                _cache_palette_use_categories(rules, use_categories)
+                use_categories_cached = True
+        catalog = (tuple(palettes), rules)
+        needs_update = bool(rules) and not (
+            rule_index_cached and use_categories_cached
+        )
+        return catalog, needs_update
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
@@ -2275,6 +2662,8 @@ def _read_persisted_palette_catalog(
 def _write_persisted_palette_catalog(
     directory_key: str,
     catalog: tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]],
+    persisted_rule_index: dict[str, object] | None,
+    use_categories: dict[str, tuple[str, ...]],
 ) -> None:
     cache_path = _palette_catalog_cache_path(directory_key)
     palettes, art_rules = catalog
@@ -2293,7 +2682,14 @@ def _write_persisted_palette_catalog(
             for palette in palettes
         ],
         "art_rules": art_rules,
+        "palette_use_categories_version": _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION,
+        "palette_use_categories": use_categories,
     }
+    if persisted_rule_index is not None:
+        payload["game_art_rule_index_version"] = (
+            _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
+        )
+        payload["game_art_rule_index"] = persisted_rule_index
     temporary_path: Path | None = None
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2385,12 +2781,13 @@ def _load_game_palette_catalog(
 
     if owns_scan:
         try:
-            result = (
+            persisted_catalog = (
                 _read_persisted_palette_catalog(directory_key)
                 if use_persisted_cache
                 else None
             )
-            if result is None:
+            if persisted_catalog is None:
+                persisted_snapshot_needs_update = True
                 # Palette discovery stays independent of the UI's name-source filters.
                 if normalized_directory.is_dir():
                     if scan_started is not None:
@@ -2403,8 +2800,17 @@ def _load_game_palette_catalog(
                     )
                 else:
                     result = (), {}
+            else:
+                result, persisted_snapshot_needs_update = persisted_catalog
             _check_palette_cancellation(scan_cancellation_event)
-            _get_game_art_rule_index(result[1])
+            rule_index = _get_game_art_rule_index(result[1])
+            use_categories = _palette_use_categories(result[1])
+            persisted_rule_index = (
+                _serialize_game_art_rule_index(rule_index, result[1])
+                if persisted_snapshot_needs_update
+                else None
+            )
+            _check_palette_cancellation(cancellation_event)
         except BaseException as exc:
             with _GAME_PALETTE_CACHE_LOCK:
                 _GAME_PALETTE_INFLIGHT.pop(cache_key, None)
@@ -2414,7 +2820,13 @@ def _load_game_palette_catalog(
             _GAME_PALETTE_INFLIGHT.pop(cache_key, None)
             if _GAME_PALETTE_GENERATIONS.get(directory_key, 0) == generation:
                 _GAME_PALETTE_CACHE[cache_key] = result
-                _write_persisted_palette_catalog(directory_key, result)
+                if persisted_snapshot_needs_update:
+                    _write_persisted_palette_catalog(
+                        directory_key,
+                        result,
+                        persisted_rule_index,
+                        use_categories,
+                    )
             pending.set_result(result)
         _check_palette_cancellation(cancellation_event)
         return result
@@ -2528,10 +2940,11 @@ def _build_game_palette_catalog(
                 normalized_name in _GAME_RULE_CONFIG_NAMES
                 and len(rule_configs) < _MAX_GAME_RULE_CONFIGS
             ):
-                data = read_mix_entry_bytes(
+                data = _read_preview_mix_entry_bytes(
                     archive,
                     entry,
                     max_bytes=_MAX_GAME_RULE_CONFIG_BYTES,
+                    cancellation_event=cancellation_event,
                 )
                 if data is not None:
                     rule_configs.append((normalized_name, data))
@@ -2541,7 +2954,12 @@ def _build_game_palette_catalog(
                 or (entry.file_type or "").casefold() == "pal"
             )
             if is_palette:
-                data = read_mix_entry_bytes(archive, entry, max_bytes=64 * 1024)
+                data = _read_preview_mix_entry_bytes(
+                    archive,
+                    entry,
+                    max_bytes=64 * 1024,
+                    cancellation_event=cancellation_event,
+                )
                 if data is not None:
                     try:
                         colors = decode_westwood_palette(data)
@@ -2949,9 +3367,25 @@ def _animation_family_palette_rules(
     return tuple(matching_rules)
 
 
+def _cache_game_art_rule_index(
+    art_rules: dict[str, dict[str, str]],
+    index: _GameArtRuleIndex,
+) -> None:
+    if not art_rules:
+        return
+    cache_key = id(art_rules)
+    with _GAME_PALETTE_CACHE_LOCK:
+        _GAME_ART_RULE_INDEX_CACHE[cache_key] = (art_rules, index)
+        while len(_GAME_ART_RULE_INDEX_CACHE) > _MAX_GAME_ART_RULE_INDEX_CACHE:
+            del _GAME_ART_RULE_INDEX_CACHE[next(iter(_GAME_ART_RULE_INDEX_CACHE))]
+
+
 def _get_game_art_rule_index(
     art_rules: dict[str, dict[str, str]],
 ) -> _GameArtRuleIndex:
+    if not art_rules:
+        return _EMPTY_GAME_ART_RULE_INDEX
+
     cache_key = id(art_rules)
     with _GAME_PALETTE_CACHE_LOCK:
         cached = _GAME_ART_RULE_INDEX_CACHE.get(cache_key)
@@ -3002,16 +3436,37 @@ def _get_game_art_rule_index(
                 for key, value in linked_palettes.items()
             },
         )
-        _GAME_ART_RULE_INDEX_CACHE[cache_key] = (art_rules, index)
-        while len(_GAME_ART_RULE_INDEX_CACHE) > _MAX_GAME_ART_RULE_INDEX_CACHE:
-            del _GAME_ART_RULE_INDEX_CACHE[next(iter(_GAME_ART_RULE_INDEX_CACHE))]
+        _cache_game_art_rule_index(art_rules, index)
         return index
+
+
+def _cache_palette_use_categories(
+    art_rules: dict[str, dict[str, str]],
+    categories: dict[str, tuple[str, ...]],
+) -> None:
+    if not art_rules:
+        return
+    cache_key = id(art_rules)
+    with _GAME_PALETTE_CACHE_LOCK:
+        _PALETTE_USE_CATEGORY_CACHE[cache_key] = (art_rules, categories)
+        while len(_PALETTE_USE_CATEGORY_CACHE) > _MAX_GAME_ART_RULE_INDEX_CACHE:
+            del _PALETTE_USE_CATEGORY_CACHE[next(iter(_PALETTE_USE_CATEGORY_CACHE))]
 
 
 # @arch mix-browser.palette-use-categories utility | en: Infers palette uses from built-in rules and configured Art references | zh: 根据内置规则和已配置的 Art 引用推断色盘用途
 def _palette_use_categories(
     art_rules: dict[str, dict[str, str]],
 ) -> dict[str, tuple[str, ...]]:
+    category_order = {
+        category: index
+        for index, category in enumerate(_PALETTE_USE_CATEGORY_ORDER)
+    }
+    if not art_rules:
+        return {
+            name: tuple(sorted(categories, key=category_order.__getitem__))
+            for name, categories in _DEFAULT_PALETTE_USE_CATEGORIES.items()
+        }
+
     cache_key = id(art_rules)
     with _GAME_PALETTE_CACHE_LOCK:
         cached = _PALETTE_USE_CATEGORY_CACHE.get(cache_key)
@@ -3087,18 +3542,11 @@ def _palette_use_categories(
             if _is_enabled(rules.get("terrainpalette", "")):
                 add_palette_names(palette_names, {"terrain"})
 
-    category_order = {
-        category: index
-        for index, category in enumerate(_PALETTE_USE_CATEGORY_ORDER)
-    }
     categorized = {
         name: tuple(sorted(categories, key=category_order.__getitem__))
         for name, categories in uses.items()
     }
-    with _GAME_PALETTE_CACHE_LOCK:
-        _PALETTE_USE_CATEGORY_CACHE[cache_key] = (art_rules, categorized)
-        while len(_PALETTE_USE_CATEGORY_CACHE) > _MAX_GAME_ART_RULE_INDEX_CACHE:
-            del _PALETTE_USE_CATEGORY_CACHE[next(iter(_PALETTE_USE_CATEGORY_CACHE))]
+    _cache_palette_use_categories(art_rules, categorized)
     return categorized
 
 

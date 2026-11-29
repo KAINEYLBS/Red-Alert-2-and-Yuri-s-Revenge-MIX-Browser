@@ -499,7 +499,7 @@ class VlcMediaPlayer(QWidget):
         else:
             candidates.extend(
                 (
-                    application_root / ".runtime" / "vlc",
+                    application_root / "temp" / "runtime" / "vlc",
                     application_root / "vlc",
                 )
             )

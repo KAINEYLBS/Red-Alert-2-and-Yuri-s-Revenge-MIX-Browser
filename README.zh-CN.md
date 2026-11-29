@@ -2,7 +2,7 @@
 
 **Red Alert 2 and Yuri's Revenge MIX Browser** 是一款桌面应用，用于浏览和管理 Westwood MIX 归档，以及普通游戏文件和文件夹。
 
-版本：**1.2.1**
+版本：**1.2.2**
 
 README： [English](README.md) | 简体中文  
 界面语言：英语、简体中文
@@ -83,7 +83,7 @@ run.bat
 
 ## Windows 打包
 
-如果 `.runtime\vlc` 中仍没有 VLC runtime，请先准备一次：
+如果 `temp\runtime\vlc` 中仍没有 VLC runtime，请先准备一次：
 
 ```powershell
 tools\prepare_vlc_runtime.bat
@@ -96,7 +96,7 @@ tools\prepare_vlc_runtime.bat
 package.bat
 ```
 
-打包结果位于 `dist/RA2AYRMB/RA2AYRMB.exe`。设置、导入的色盘，以及用户选择下载的社区数据库保存在 `dist/RA2AYRMB/user-data/` 中。
+打包结果位于 `temp/build/dist/RA2AYRMB/RA2AYRMB.exe`。设置、导入的色盘，以及用户选择下载的社区数据库保存在 `temp/build/dist/RA2AYRMB/user-data/` 中。
 
 ## CLI
 

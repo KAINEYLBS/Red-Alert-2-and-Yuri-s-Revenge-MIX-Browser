@@ -1,4 +1,4 @@
-"""Write release workflow status messages with console emphasis colors."""
+"""Write colored command-line status messages."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ _WINDOWS_ATTRIBUTES = {"red": 0x0C, "green": 0x0A, "yellow": 0x0E}
 _ANSI_CODES = {"red": "\x1b[91m", "green": "\x1b[92m", "yellow": "\x1b[93m"}
 
 
-# @arch ra2ayrmb.release-console-status utility | en: Prints colored release status messages | zh: 使用强调色输出发布状态信息
+# @arch ra2ayrmb.console-status utility | en: Prints colored command-line status messages | zh: 为命令行程序输出带强调色的状态信息
 def write_status(message: str, color: str, *, stream: TextIO | None = None) -> None:
     output = stream or sys.stdout
     normalized_color = color.casefold()
     if normalized_color not in _WINDOWS_ATTRIBUTES:
-        raise ValueError(f"Unsupported release status color: {color}")
+        raise ValueError(f"Unsupported status color: {color}")
 
     if os.name == "nt":
         try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import locale
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +35,12 @@ class DocumentPreviewResult:
 
 
 # @arch mix-browser.document-preview service | en: Reads and decodes text entries from MIX archives | zh: 从 MIX 归档读取并解码文本条目
-def load_document_preview(archive: MixArchiveIndex, entry: MixEntry) -> DocumentPreviewResult:
+def load_document_preview(
+    archive: MixArchiveIndex,
+    entry: MixEntry,
+    *,
+    cancellation_requested: Callable[[], bool] | None = None,
+) -> DocumentPreviewResult:
     suffix = Path(entry.name or "").suffix.casefold()
     if (entry.file_type or "").upper() not in {"INI", "TXT"} and suffix not in _DOCUMENT_SUFFIXES:
         return DocumentPreviewResult(
@@ -44,7 +50,12 @@ def load_document_preview(archive: MixArchiveIndex, entry: MixEntry) -> Document
             )
         )
 
-    data = read_mix_entry_prefix(archive, entry, max_bytes=_MAX_DOCUMENT_PREVIEW_BYTES)
+    data = read_mix_entry_prefix(
+        archive,
+        entry,
+        max_bytes=_MAX_DOCUMENT_PREVIEW_BYTES,
+        cancellation_requested=cancellation_requested,
+    )
     if data is None:
         return DocumentPreviewResult(
             message=QCoreApplication.translate(

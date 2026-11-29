@@ -2,7 +2,7 @@
 
 **Red Alert 2 and Yuri's Revenge MIX Browser** is a desktop application for browsing and managing Westwood MIX archives alongside ordinary game files and folders.
 
-Version: **1.2.1**
+Version: **1.2.2**
 
 README: English | [简体中文](README.zh-CN.md)  
 Interface languages: English and Simplified Chinese
@@ -83,7 +83,7 @@ run.bat
 
 ## Build for Windows
 
-If `.runtime\vlc` is still missing, prepare the VLC runtime once:
+If `temp\runtime\vlc` is still missing, prepare the VLC runtime once:
 
 ```powershell
 tools\prepare_vlc_runtime.bat
@@ -96,9 +96,7 @@ Then install PyInstaller into the project environment and run the packaging scri
 package.bat
 ```
 
-The onedir build is created at `dist/RA2AYRMB/RA2AYRMB.exe`. Settings, imported palettes, and the optional community database are stored under `dist/RA2AYRMB/user-data/`.
-
-For release builds, run `build-release.bat`. Upload-ready archives and the VLC source comparison decision are collected under `release-artifacts/upload-v<version>/`; license and binary audit reports are kept under `release-artifacts/review-v<version>/`. Run `tools\check_release_licenses.bat` to recheck existing artifacts. It checks archives in the `release-artifacts/` root first, then falls back to `upload-v<version>/` after upload staging; you can also pass a source-tree path and release-output path. The check blocks missing files or mismatched source offers; it also lists manual reviews that must be completed against the exact Windows package because scripts cannot discover every embedded third-party component or make legal determinations.
+The onedir build is created at `temp/build/dist/RA2AYRMB/RA2AYRMB.exe`. Settings, imported palettes, and the optional community database are stored under `temp/build/dist/RA2AYRMB/user-data/`.
 
 ## CLI
 

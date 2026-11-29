@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QTableWidget,
@@ -88,6 +89,7 @@ from mix_browser.features.archive.loader import MixArchiveLoader
 from mix_browser.features.archive.name_catalog import (
     DEFAULT_MIX_NAME_GAME,
     MIX_NAME_GAME_GROUPS,
+    NAME_SOURCE_GAME_KEYS,
     XCC_NAME_GAME_KEYS,
     community_name_database_path,
 )
@@ -1702,12 +1704,12 @@ class MixNameSourcesPage(QWidget):
         super().__init__(parent)
 
         self.xcc_checkbox = QCheckBox(
-            self.tr("Use bundled XCC name list for selected game (GPL-3.0)"),
+            self.tr("Use bundled XCC name lists (GPL-3.0)"),
             self,
         )
         self.xcc_checkbox.setChecked(xcc_enabled)
         self.community_checkbox = QCheckBox(
-            self.tr("Use CnCNet community database (optional)"), self
+            self.tr("Use CnCNet MIX name database (optional)"), self
         )
         self.community_checkbox.setChecked(community_enabled and community_downloaded)
         self.community_checkbox.setEnabled(community_downloaded)
@@ -1721,6 +1723,16 @@ class MixNameSourcesPage(QWidget):
 
         source_group = QGroupBox(self.tr("Name database sources"), self)
         source_layout = QVBoxLayout(source_group)
+        selection_note = QLabel(
+            self.tr(
+                "The selected game determines which XCC and CnCNet name lists are used."
+            ),
+            self,
+        )
+        selection_note.setWordWrap(True)
+        selection_note.setProperty("visualRole", "description")
+        source_layout.addWidget(selection_note)
+
         xcc_row = QHBoxLayout()
         xcc_row.addWidget(self.xcc_checkbox)
         xcc_row.addStretch(1)
@@ -1732,15 +1744,10 @@ class MixNameSourcesPage(QWidget):
         xcc_row.addWidget(xcc_link)
         source_layout.addLayout(xcc_row)
 
-        xcc_note = QLabel(
-            self.tr(
-                "XCC includes name lists for TD, TS, and RA2/YR. The Red Alert list is available from the optional community database."
-            ),
-            self,
-        )
-        xcc_note.setWordWrap(True)
-        xcc_note.setProperty("visualRole", "description")
-        source_layout.addWidget(xcc_note)
+        xcc_coverage = QLabel(self._coverage_text("xcc"), self)
+        xcc_coverage.setWordWrap(True)
+        xcc_coverage.setProperty("visualRole", "description")
+        source_layout.addWidget(xcc_coverage)
 
         community_row = QHBoxLayout()
         community_row.addWidget(self.community_checkbox)
@@ -1748,6 +1755,11 @@ class MixNameSourcesPage(QWidget):
         community_row.addWidget(self.community_status_label)
         community_row.addWidget(self.community_download_button)
         source_layout.addLayout(community_row)
+
+        community_coverage = QLabel(self._coverage_text("community"), self)
+        community_coverage.setWordWrap(True)
+        community_coverage.setProperty("visualRole", "description")
+        source_layout.addWidget(community_coverage)
 
         community_details_row = QHBoxLayout()
         community_details_row.addStretch(1)
@@ -1769,21 +1781,19 @@ class MixNameSourcesPage(QWidget):
         local_sources.setProperty("visualRole", "description")
         local_layout.addWidget(local_sources)
 
-        community_note = QLabel(
-            self.tr(
-                "The community database is downloaded directly from CnCNet and is not included in releases."
-            ),
-            self,
-        )
-        community_note.setWordWrap(True)
-        community_note.setProperty("visualRole", "description")
-        source_layout.addWidget(community_note)
-
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.addWidget(source_group)
         layout.addWidget(local_group)
         layout.addStretch(1)
+
+    def _coverage_text(self, source_key: str) -> str:
+        game_labels = ", ".join(
+            self.tr(label)
+            for game_key, label, _database_group in MIX_NAME_GAME_GROUPS
+            if game_key in NAME_SOURCE_GAME_KEYS[source_key]
+        )
+        return self.tr("Applicable games: {0}").format(game_labels)
 
     def set_community_database_downloaded(
         self,
@@ -2064,7 +2074,7 @@ class PaletteSourcesPage(QWidget):
         row.addWidget(self.directory_edit, 1)
         row.addWidget(browse_button)
 
-        self.refresh_palette_button = QPushButton(self.tr("Refresh Palette Search"), self)
+        self.refresh_palette_button = QPushButton(self.tr("Refresh Palette Data"), self)
         self.refresh_palette_button.setEnabled(bool(directory.strip()))
         self.refresh_palette_button.clicked.connect(
             self.refresh_palette_requested.emit
@@ -2584,7 +2594,11 @@ class PreferencesDialog(QDialog):
             palette_use_categories_enabled,
             self,
         )
-        self.tabs.addTab(self.palette_sources, self.tr("Palette Sources"))
+        palette_sources_scroll = QScrollArea(self.tabs)
+        palette_sources_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        palette_sources_scroll.setWidgetResizable(True)
+        palette_sources_scroll.setWidget(self.palette_sources)
+        self.tabs.addTab(palette_sources_scroll, self.tr("Palette Sources"))
 
         self.system_integration = SystemIntegrationSettingsPage(
             system_integration_state,
@@ -2849,7 +2863,7 @@ class MixBrowserWindow(QMainWindow):
         self._pending_preview_start: Callable[[], None] | None = None
         self._preview_start_timer = QTimer(self)
         self._preview_start_timer.setSingleShot(True)
-        self._preview_start_timer.setInterval(75)
+        self._preview_start_timer.setInterval(0)
         self._preview_start_timer.timeout.connect(self._start_pending_entry_preview)
         self._palette_catalog_preloads: dict[str, Future] = {}
         self._palette_catalog_cancellations: dict[str, Event] = {}
@@ -8189,7 +8203,7 @@ class MixBrowserWindow(QMainWindow):
             QMessageBox.warning(
                 dialog,
                 self.tr("Invalid Game Directory"),
-                self.tr("Select an existing game directory before refreshing palette search."),
+                self.tr("Select an existing game directory before refreshing palette data."),
             )
             return
         try:
@@ -8201,7 +8215,7 @@ class MixBrowserWindow(QMainWindow):
         cancellation = Event()
         progress = TaskProgressDialog(
             self._progress_controller,
-            self.tr("Refreshing Palette Search"),
+            self.tr("Refreshing Palette Data"),
             self.tr('Scanning palettes and art rules in {0}...').format(directory),
             mode=ProgressMode.INDETERMINATE,
             cancel_callback=cancellation.set,
@@ -8280,8 +8294,8 @@ class MixBrowserWindow(QMainWindow):
         if error or result is None:
             QMessageBox.warning(
                 dialog,
-                self.tr("Palette Search Refresh Failed"),
-                error or "The palette search could not be refreshed.",
+                self.tr("Palette Data Refresh Failed"),
+                error or self.tr("The palette data could not be refreshed."),
             )
             return
         if self._palette_directory is None:
@@ -8593,8 +8607,10 @@ class MixBrowserWindow(QMainWindow):
 
         self._next_preview_request_id += 1
         request_id = self._next_preview_request_id
+        cancellation_event = Event()
         page.show_preview_loading(request_id, entry)
         self._preview_requests[request_id] = path_key
+        self._preview_cancellations[request_id] = cancellation_event
         palette_context = tuple(title for _, title in page.ancestors) + (
             page.display_title,
         )
@@ -8607,6 +8623,7 @@ class MixBrowserWindow(QMainWindow):
             source,
             entry,
             palette_context,
+            cancellation_event,
         )
         self._preview_start_timer.start()
 
@@ -8626,6 +8643,7 @@ class MixBrowserWindow(QMainWindow):
         source: MixArchiveIndex | Path,
         entry: MixEntry | DirectoryEntry,
         palette_context: tuple[str, ...],
+        cancellation_event: Event,
     ) -> None:
         page = self._pages_by_path.get(path_key)
         if (
@@ -8635,6 +8653,7 @@ class MixBrowserWindow(QMainWindow):
             or self._preview_requests.get(request_id) != path_key
         ):
             self._preview_requests.pop(request_id, None)
+            self._preview_cancellations.pop(request_id, None)
             return
         if isinstance(entry, MixEntry):
             future = self._task_executor.submit(
@@ -8648,6 +8667,7 @@ class MixBrowserWindow(QMainWindow):
                 palette_library=self._palette_library_rules,
                 include_game_palettes=self._palette_directory is None,
                 palette_context=palette_context,
+                cancellation_event=cancellation_event,
             )
         else:
             future = self._task_executor.submit(
@@ -8660,6 +8680,7 @@ class MixBrowserWindow(QMainWindow):
                 palette_library=self._palette_library_rules,
                 include_game_palettes=self._palette_directory is None,
                 palette_context=palette_context,
+                cancellation_event=cancellation_event,
             )
         self._preview_futures[path_key] = (request_id, future)
         future.add_done_callback(
@@ -8668,25 +8689,30 @@ class MixBrowserWindow(QMainWindow):
 
     def _cancel_entry_preview(self, path_key: str) -> bool:
         cancelled_pending = False
+        request_ids: list[int] = []
         if self._pending_preview_path_key == path_key:
             self._preview_start_timer.stop()
             if self._pending_preview_request_id is not None:
-                self._preview_requests.pop(self._pending_preview_request_id, None)
+                request_ids.append(self._pending_preview_request_id)
             self._pending_preview_path_key = None
             self._pending_preview_request_id = None
             self._pending_preview_start = None
             cancelled_pending = True
         pending = self._preview_futures.pop(path_key, None)
-        if pending is None:
-            return cancelled_pending
-        request_id, future = pending
-        self._preview_requests.pop(request_id, None)
-        self._preview_palette_base_results.pop(request_id, None)
-        cancellation_event = self._preview_cancellations.pop(request_id, None)
-        if cancellation_event is not None:
-            cancellation_event.set()
-        future.cancel()
-        return True
+        if pending is not None:
+            request_id, future = pending
+            request_ids.append(request_id)
+        else:
+            future = None
+        for request_id in request_ids:
+            self._preview_requests.pop(request_id, None)
+            self._preview_palette_base_results.pop(request_id, None)
+            cancellation_event = self._preview_cancellations.pop(request_id, None)
+            if cancellation_event is not None:
+                cancellation_event.set()
+        if future is not None:
+            future.cancel()
+        return cancelled_pending or pending is not None
 
     def _forward_entry_preview(
         self,
@@ -8724,6 +8750,7 @@ class MixBrowserWindow(QMainWindow):
         page = self._pages_by_path.get(path_key)
         if page is None:
             self._preview_requests.pop(request_id, None)
+            self._preview_cancellations.pop(request_id, None)
             self._preview_palette_base_results.pop(request_id, None)
             return
         if error or not isinstance(result, EntryPreviewResult):
@@ -8744,7 +8771,10 @@ class MixBrowserWindow(QMainWindow):
             and (result.frames or result.voxel_model is not None)
         ):
             preview_entry = page.preview_entry
-            cancellation_event = Event()
+            cancellation_event = self._preview_cancellations.get(request_id)
+            if cancellation_event is None:
+                cancellation_event = Event()
+                self._preview_cancellations[request_id] = cancellation_event
             if (
                 isinstance(page, MixArchivePage)
                 and isinstance(preview_entry, MixEntry)
@@ -8803,6 +8833,7 @@ class MixBrowserWindow(QMainWindow):
                 return
         page.show_preview_result(request_id, result)
         self._preview_requests.pop(request_id, None)
+        self._preview_cancellations.pop(request_id, None)
 
     def _forward_entry_palette_update(
         self,

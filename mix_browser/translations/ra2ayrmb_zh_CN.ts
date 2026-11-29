@@ -2706,13 +2706,13 @@ CLI 和 MCP 提供程序化接口，供自动化任务与其他系统集成使�
     </message>
     <message>
         <location filename="../features/browser/window.py" line="5359"/>
-        <source>Select an existing game directory before refreshing palette search.</source>
-        <translation>请先选择现有游戏目录，再刷新色盘搜索。</translation>
+        <source>Select an existing game directory before refreshing palette data.</source>
+        <translation>请先选择现有游戏目录，再刷新色盘数据。</translation>
     </message>
     <message>
         <location filename="../features/browser/window.py" line="5370"/>
-        <source>Refreshing Palette Search</source>
-        <translation>正在刷新色盘搜索</translation>
+        <source>Refreshing Palette Data</source>
+        <translation>正在刷新色盘数据</translation>
     </message>
     <message>
         <location filename="../features/browser/window.py" line="5371"/>
@@ -2726,8 +2726,13 @@ CLI 和 MCP 提供程序化接口，供自动化任务与其他系统集成使�
     </message>
     <message>
         <location filename="../features/browser/window.py" line="5450"/>
-        <source>Palette Search Refresh Failed</source>
-        <translation>刷新色盘搜索失败</translation>
+        <source>Palette Data Refresh Failed</source>
+        <translation>刷新色盘数据失败</translation>
+    </message>
+    <message>
+        <location filename="../features/browser/window.py" line="5451"/>
+        <source>The palette data could not be refreshed.</source>
+        <translation>无法刷新色盘数据。</translation>
     </message>
     <message>
         <location filename="../features/browser/window.py" line="6051"/>
@@ -3282,12 +3287,12 @@ Source:
     <name>MixNameSourcesPage</name>
     <message>
         <location filename="../features/browser/window.py" line="1041"/>
-        <source>Use bundled XCC name list for selected game (GPL-3.0)</source>
-        <translation>使用所选游戏对应的内置 XCC 名称列表（GPL-3.0）</translation>
+        <source>Use bundled XCC name lists (GPL-3.0)</source>
+        <translation>使用内置 XCC 名称列表（GPL-3.0）</translation>
     </message>
     <message>
-        <source>Use CnCNet community database (optional)</source>
-        <translation>使用 CnCNet 社区数据库（可选）</translation>
+        <source>Use CnCNet MIX name database (optional)</source>
+        <translation>使用 CnCNet MIX 名称数据库（可选）</translation>
     </message>
     <message>
         <source>Download</source>
@@ -3316,8 +3321,28 @@ Source:
         <translation>&lt;a href=&quot;https://github.com/OlafvdSpek/xcc/tree/master/data&quot;&gt;XCC Utilities MIX 名称列表&lt;/a&gt;</translation>
     </message>
     <message>
-        <source>XCC includes name lists for TD, TS, and RA2/YR. The Red Alert list is available from the optional community database.</source>
-        <translation>XCC 内置了 TD、TS 和 RA2/YR 的名称列表。红色警戒（RA）名称列表来自可选的社区数据库。</translation>
+        <source>Tiberian Dawn (TD)</source>
+        <translation>泰伯利亚黎明 (TD)</translation>
+    </message>
+    <message>
+        <source>Red Alert (RA)</source>
+        <translation>红色警戒 (RA)</translation>
+    </message>
+    <message>
+        <source>Tiberian Sun (TS)</source>
+        <translation>泰伯利亚之日 (TS)</translation>
+    </message>
+    <message>
+        <source>Red Alert 2 and Yuri's Revenge (RA2/YR)</source>
+        <translation>红色警戒 2 与尤里的复仇 (RA2/YR)</translation>
+    </message>
+    <message>
+        <source>Applicable games: {0}</source>
+        <translation>适用游戏：{0}</translation>
+    </message>
+    <message>
+        <source>The selected game determines which XCC and CnCNet name lists are used.</source>
+        <translation>当前所选游戏决定使用哪一组 XCC 和 CnCNet 名称列表。</translation>
     </message>
     <message>
         <location filename="../features/browser/window.py" line="1063"/>
@@ -3333,10 +3358,6 @@ Source:
         <location filename="../features/browser/window.py" line="1072"/>
         <source>The opened MIX's embedded local database is always included.</source>
         <translation>始终会使用当前打开 MIX 中嵌入的本地数据库。</translation>
-    </message>
-    <message>
-        <source>The community database is downloaded directly from CnCNet and is not included in releases.</source>
-        <translation>社区数据库将直接从 CnCNet 下载，不随程序版本发布。</translation>
     </message>
 </context>
 <context>
@@ -3761,8 +3782,8 @@ lib.pal&lt;/pre&gt;
     </message>
     <message>
         <location filename="../features/browser/window.py" line="1357"/>
-        <source>Refresh Palette Search</source>
-        <translation>刷新色盘搜索</translation>
+        <source>Refresh Palette Data</source>
+        <translation>刷新色盘数据</translation>
     </message>
     <message>
         <location filename="../features/browser/window.py" line="1368"/>
@@ -4732,6 +4753,26 @@ lib.pal&lt;/pre&gt;
     <message>
         <source>Changes since {0}</source>
         <translation>自 {0} 以来的更新</translation>
+    </message>
+    <message>
+        <source>Preferences now show which games each optional name database supports.</source>
+        <translation>首选项现在会显示每个可选名称数据库支持的游戏。</translation>
+    </message>
+    <message>
+        <source>Fixed palette selection and navigation: clicks now switch the selected palette, and the mouse wheel follows the displayed order when palettes are grouped by use.</source>
+        <translation>修复了色盘选择和切换问题：单击可切换选中的色盘；按用途分组时，滚轮会按照显示顺序切换。</translation>
+    </message>
+    <message>
+        <source>Fixed clipped content in the Palette Sources preferences tab; it now scrolls when its contents exceed the window.</source>
+        <translation>修复了首选项中色盘来源页内容被窗口裁切的问题；内容超出窗口时，现在可以在页内滚动查看。</translation>
+    </message>
+    <message>
+        <source>Switching to another item now cancels unfinished work for the previous preview, keeping preview processing focused on the current selection.</source>
+        <translation>切换到其他项时会取消上一项尚未完成的预览处理，让后台工作集中于当前选择。</translation>
+    </message>
+    <message>
+        <source>Palette data and usage classifications are now cached between launches, reducing repeated scans and first-use preparation.</source>
+        <translation>色盘数据及用途分类现在会在不同启动之间缓存，减少重复扫描和首次准备耗时。</translation>
     </message>
     <message>
         <source>Voxel preview lighting is brighter, making model surfaces and details easier to see.</source>

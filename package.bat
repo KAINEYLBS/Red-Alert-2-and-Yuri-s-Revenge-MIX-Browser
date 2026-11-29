@@ -30,7 +30,7 @@ if errorlevel 1 (
     set "EXIT_CODE=1"
     goto :finish
 )
-"%PYTHON%" -c "import platform, ssl; from importlib.metadata import version; from tools.release_console import write_status; expected={'PySide6-Essentials':'6.11.1','shiboken6':'6.11.1','python-vlc':'3.0.21203','pyinstaller':'6.20.0','pycryptodomex':'3.23.0','cffi':'2.1.1','pycparser':'3.12','setuptools':'84.0.0','packaging':'26.3','typing-extensions':'4.16.0'}; actual={name:version(name) for name in expected}; failures=[name + ': expected ' + wanted + ', found ' + actual[name] for name,wanted in expected.items() if actual[name] != wanted]; failures += [] if platform.python_version() == '3.14.7' else ['CPython: expected 3.14.7, found ' + platform.python_version()]; failures += [] if ssl.OPENSSL_VERSION.startswith('OpenSSL 3.5.7 ') else ['OpenSSL: expected 3.5.7, found ' + ssl.OPENSSL_VERSION]; write_status('Reviewed package versions matched.' if not failures else '; '.join(failures), 'green' if not failures else 'red'); raise SystemExit(bool(failures))"
+"%PYTHON%" -c "import platform, ssl; from importlib.metadata import version; from tools.console import write_status; expected={'PySide6-Essentials':'6.11.1','shiboken6':'6.11.1','python-vlc':'3.0.21203','pyinstaller':'6.20.0','pycryptodomex':'3.23.0','cffi':'2.1.1','pycparser':'3.12','setuptools':'84.0.0','packaging':'26.3','typing-extensions':'4.16.0'}; actual={name:version(name) for name in expected}; failures=[name + ': expected ' + wanted + ', found ' + actual[name] for name,wanted in expected.items() if actual[name] != wanted]; failures += [] if platform.python_version() == '3.14.7' else ['CPython: expected 3.14.7, found ' + platform.python_version()]; failures += [] if ssl.OPENSSL_VERSION.startswith('OpenSSL 3.5.7 ') else ['OpenSSL: expected 3.5.7, found ' + ssl.OPENSSL_VERSION]; write_status('Reviewed package versions matched.' if not failures else '; '.join(failures), 'green' if not failures else 'red'); raise SystemExit(bool(failures))"
 if errorlevel 1 (
     call :write_status Red "The Python environment does not match the reviewed component versions in THIRD_PARTY_NOTICES.md."
     set "EXIT_CODE=1"
@@ -43,7 +43,8 @@ if errorlevel 1 (
     goto :finish
 )
 
-set "VLC_RUNTIME=%~dp0.runtime\vlc"
+set "VLC_RUNTIME=%~dp0temp\runtime\vlc"
+set "DIST_ROOT=temp\build\dist"
 if not exist "%VLC_RUNTIME%\libvlc.dll" (
     call :write_status Red "The VLC runtime is missing at %VLC_RUNTIME%."
     call :write_status Red "Prepare VLC using README instructions, or run the local link helper from your separate source checkout."
@@ -91,24 +92,25 @@ if not exist "%VLC_RUNTIME%\COPYING.txt" (
     set "EXIT_CODE=1"
     goto :finish
 )
-if not exist "%VLC_RUNTIME%\README.txt" (
-    call :write_status Red "The VLC runtime README is missing from the prepared runtime."
-    set "EXIT_CODE=1"
-    goto :finish
-)
-if not exist "dist" goto :dist_cleaned
-call :write_status Yellow "The entire dist directory will be deleted before packaging: %CD%\dist"
+if not exist "%DIST_ROOT%" goto :dist_cleaned
+call :write_status Yellow "The previous packaged output will be deleted before packaging: %CD%\%DIST_ROOT%"
 set "CLEAN_CONFIRM="
 set /p "CLEAN_CONFIRM=Enter Y to continue: "
 if /I not "%CLEAN_CONFIRM%"=="Y" goto :package_cancelled
-rmdir /s /q "dist"
-if exist "dist" (
-    call :write_status Red "Could not clear the existing dist directory. Close files using it and retry."
+rmdir /s /q "%DIST_ROOT%"
+if exist "%DIST_ROOT%" (
+    call :write_status Red "Could not clear the previous packaged output. Close files using it and retry."
     set "EXIT_CODE=1"
     goto :finish
 )
 
 :dist_cleaned
+if not exist "temp\build" mkdir "temp\build"
+if errorlevel 1 (
+    call :write_status Red "Could not create the temporary build directory: temp\build"
+    set "EXIT_CODE=1"
+    goto :finish
+)
 
 "%PYTHON%" -m PyInstaller ^
     --noconfirm ^
@@ -125,9 +127,9 @@ if exist "dist" (
     --exclude-module PySide6.QtPdfWidgets ^
     --exclude-module PySide6.QtQml ^
     --exclude-module PySide6.QtQuick ^
-    --distpath dist ^
-    --workpath .pyinstaller-work\build ^
-    --specpath .pyinstaller-work ^
+    --distpath "%DIST_ROOT%" ^
+    --workpath temp\build\pyinstaller\build ^
+    --specpath temp\build\pyinstaller ^
     --add-data "%~dp0mix_browser\data\icons;mix_browser\data\icons" ^
     --add-data "%~dp0mix_browser\data\name_sources\xcc\ra2 mix description.txt;mix_browser\data\name_sources\xcc" ^
     --add-data "%~dp0mix_browser\data\name_sources\xcc\td mix description.txt;mix_browser\data\name_sources\xcc" ^
@@ -140,30 +142,30 @@ if errorlevel 1 (
     goto :finish
 )
 
-if not exist "dist\RA2AYRMB\RA2AYRMB.exe" (
-    call :write_status Red "Packaging completed without the expected executable: dist\RA2AYRMB\RA2AYRMB.exe"
+if not exist "%DIST_ROOT%\RA2AYRMB\RA2AYRMB.exe" (
+    call :write_status Red "Packaging completed without the expected executable: %DIST_ROOT%\RA2AYRMB\RA2AYRMB.exe"
     set "EXIT_CODE=1"
     goto :finish
 )
 
-if not exist "dist\RA2AYRMB\python-vlc" mkdir "dist\RA2AYRMB\python-vlc"
+if not exist "%DIST_ROOT%\RA2AYRMB\python-vlc" mkdir "%DIST_ROOT%\RA2AYRMB\python-vlc"
 if errorlevel 1 goto :python_vlc_copy_failed
-copy /b "%~dp0third_party\python-vlc\vlc.py" "dist\RA2AYRMB\python-vlc\vlc.py" >nul
+copy /b "%~dp0third_party\python-vlc\vlc.py" "%DIST_ROOT%\RA2AYRMB\python-vlc\vlc.py" >nul
 if errorlevel 1 goto :python_vlc_copy_failed
-if not exist "dist\RA2AYRMB\python-vlc\vlc.py" goto :python_vlc_copy_failed
+if not exist "%DIST_ROOT%\RA2AYRMB\python-vlc\vlc.py" goto :python_vlc_copy_failed
 
-if not exist "dist\RA2AYRMB\_internal\PySide6\plugins\styles\qmodernwindowsstyle.dll" (
+if not exist "%DIST_ROOT%\RA2AYRMB\_internal\PySide6\plugins\styles\qmodernwindowsstyle.dll" (
     call :write_status Red "Packaging omitted the Qt Windows 11 style plugin required to match source UI rendering."
     set "EXIT_CODE=1"
     goto :finish
 )
-if exist "dist\RA2AYRMB\_internal\setuptools\_vendor\jaraco\text\Lorem ipsum.txt" (
+if exist "%DIST_ROOT%\RA2AYRMB\_internal\setuptools\_vendor\jaraco\text\Lorem ipsum.txt" (
     call :write_status Red "Packaging included an unused setuptools Lorem ipsum sample file."
     set "EXIT_CODE=1"
     goto :finish
 )
 
-set "VLC_DIST=%~dp0dist\RA2AYRMB\vlc"
+set "VLC_DIST=%~dp0%DIST_ROOT%\RA2AYRMB\vlc"
 set "VLC_COPY_SCRIPT=%~dp0tools\copy_vlc_runtime.ps1"
 "%POWERSHELL%" -NoProfile -ExecutionPolicy Bypass -File "%VLC_COPY_SCRIPT%" -Source "%VLC_RUNTIME%" -Destination "%VLC_DIST%"
 if errorlevel 1 goto :vlc_copy_failed
@@ -176,7 +178,7 @@ if not exist "%VLC_DIST%\plugins\audio_filter\libaudio_format_plugin.dll" goto :
 if not exist "%VLC_DIST%\plugins\audio_filter\libtrivial_channel_mixer_plugin.dll" goto :vlc_copy_failed
 if not exist "%VLC_DIST%\plugins\plugins.dat" goto :vlc_copy_failed
 
-set "LICENSE_ROOT=dist\RA2AYRMB\licenses"
+set "LICENSE_ROOT=%DIST_ROOT%\RA2AYRMB\licenses"
 if not exist "%LICENSE_ROOT%" mkdir "%LICENSE_ROOT%"
 if errorlevel 1 goto :license_copy_failed
 
@@ -246,14 +248,30 @@ for /d %%D in (.venv\Lib\site-packages\setuptools-*.dist-info) do (
 if not defined SETUPTOOLS_LICENSE_FOUND goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\setuptools\LICENSE" goto :license_copy_failed
 
-robocopy "%~dp0.venv\Lib\site-packages\setuptools\_vendor" "%LICENSE_ROOT%\setuptools-vendor" LICENSE* /S /R:1 /W:1 >nul
-if errorlevel 8 goto :license_copy_failed
+call :copy_vendor_license "backports.tarfile-1.2.0.dist-info\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "jaraco.text-4.0.0.dist-info\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "jaraco_context-6.1.0.dist-info\licenses\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "jaraco_functools-4.4.0.dist-info\licenses\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "more_itertools-10.8.0.dist-info\licenses\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "packaging-26.0.dist-info\licenses\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "packaging-26.0.dist-info\licenses\LICENSE.APACHE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "packaging-26.0.dist-info\licenses\LICENSE.BSD"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "tomli-2.4.0.dist-info\licenses\LICENSE"
+if errorlevel 1 goto :license_copy_failed
+call :copy_vendor_license "wheel-0.46.3.dist-info\licenses\LICENSE.txt"
+if errorlevel 1 goto :license_copy_failed
 
 if not exist "%LICENSE_ROOT%\VLC" mkdir "%LICENSE_ROOT%\VLC"
 if errorlevel 1 goto :license_copy_failed
 copy /b "%VLC_RUNTIME%\COPYING.txt" "%LICENSE_ROOT%\VLC\COPYING.txt" >nul
-if errorlevel 1 goto :license_copy_failed
-copy /b "%VLC_RUNTIME%\README.txt" "%LICENSE_ROOT%\VLC\README.txt" >nul
 if errorlevel 1 goto :license_copy_failed
 copy /b "%~dp0docs\licenses\VLC\SOURCE_CODE_OFFER.txt" "%LICENSE_ROOT%\VLC\SOURCE_CODE_OFFER.txt" >nul
 if errorlevel 1 goto :license_copy_failed
@@ -269,7 +287,7 @@ copy /b "%~dp0docs\vlc_runtime_licenses.md" "%LICENSE_ROOT%\VLC\PLUGIN_LICENSES.
 if errorlevel 1 goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\VLC\PLUGIN_LICENSES.md" goto :license_copy_failed
 
-call :write_status Green "Packaging completed: dist\RA2AYRMB\RA2AYRMB.exe"
+call :write_status Green "Packaging completed: %DIST_ROOT%\RA2AYRMB\RA2AYRMB.exe"
 set "EXIT_CODE=0"
 goto :finish
 
@@ -308,4 +326,14 @@ if exist "%POWERSHELL%" (
 ) else (
     echo %STATUS_TEXT%
 )
+exit /b 0
+
+:copy_vendor_license
+set "VENDOR_LICENSE_RELATIVE=%~1"
+set "VENDOR_LICENSE_SOURCE=%~dp0.venv\Lib\site-packages\setuptools\_vendor\%VENDOR_LICENSE_RELATIVE%"
+set "VENDOR_LICENSE_DESTINATION=%LICENSE_ROOT%\setuptools-vendor\%VENDOR_LICENSE_RELATIVE%"
+for %%D in ("%VENDOR_LICENSE_DESTINATION%") do if not exist "%%~dpD" mkdir "%%~dpD"
+if errorlevel 1 exit /b 1
+copy /b "%VENDOR_LICENSE_SOURCE%" "%VENDOR_LICENSE_DESTINATION%" >nul
+if errorlevel 1 exit /b 1
 exit /b 0
