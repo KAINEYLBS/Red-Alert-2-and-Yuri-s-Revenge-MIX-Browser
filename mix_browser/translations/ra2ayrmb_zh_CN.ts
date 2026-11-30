@@ -4755,6 +4755,14 @@ lib.pal&lt;/pre&gt;
         <translation>自 {0} 以来的更新</translation>
     </message>
     <message>
+        <source>Fixed an issue where interacting with a preview in the first tab could leave it stale until the window lost focus.</source>
+        <translation>修复了首个标签页中的预览在交互后可能不刷新的问题；修复前，窗口失去焦点后预览才会更新。</translation>
+    </message>
+    <message>
+        <source>Fixed Set Game Directory opening Preferences on the first tab instead of Palette Sources.</source>
+        <translation>修复了点击“设置游戏目录”后，首选项停留在第一个标签页而非“色盘来源”的问题。</translation>
+    </message>
+    <message>
         <source>Preferences now show which games each optional name database supports.</source>
         <translation>首选项现在会显示每个可选名称数据库支持的游戏。</translation>
     </message>

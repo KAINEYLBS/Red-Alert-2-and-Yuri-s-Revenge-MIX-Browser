@@ -4,7 +4,7 @@ For each RA2AYRMB Windows executable package containing this notice, KAINEYLBS o
 
 The project source archive for this release is:
 
-https://github.com/KAINEYLBS/Red-Alert-2-and-Yuri-s-Revenge-MIX-Browser/releases/download/v1.2.2/RA2AYRMB-source-1.2.2.7z
+https://github.com/KAINEYLBS/Red-Alert-2-and-Yuri-s-Revenge-MIX-Browser/releases/download/v1.2.3/RA2AYRMB-source-1.2.3.7z
 
 The GPL-enabled VLC runtime and its incorporated dependencies are provided separately at:
 

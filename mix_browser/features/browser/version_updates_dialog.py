@@ -19,8 +19,12 @@ from mix_browser import __version__
 from mix_browser.shared.versioning import format_display_version
 
 
-_PREVIOUS_RELEASE_VERSION = "1.2.1"
+_PREVIOUS_RELEASE_VERSION = "1.2.2"
 _RELEASE_HISTORY = (
+    (
+        "1.2.2",
+        "1.2.3",
+    ),
     (
         "1.2.1",
         "1.2.2",
@@ -118,6 +122,16 @@ class VersionUpdatesDialog(QDialog):
     def _current_release_notes(self) -> tuple[str, ...]:
         return (
             self.tr(
+                "Fixed an issue where interacting with a preview in the first tab could leave it stale until the window lost focus."
+            ),
+            self.tr(
+                "Fixed Set Game Directory opening Preferences on the first tab instead of Palette Sources."
+            ),
+        )
+
+    def _release_1_2_2_notes(self) -> tuple[str, ...]:
+        return (
+            self.tr(
                 "Preferences now show which games each optional name database supports."
             ),
             self.tr(
@@ -175,6 +189,8 @@ class VersionUpdatesDialog(QDialog):
     def _release_history_notes(self, end_version: str) -> tuple[str, ...]:
         if end_version == __version__:
             return self._current_release_notes()
+        if end_version == "1.2.2":
+            return self._release_1_2_2_notes()
         if end_version == "1.2.1":
             return (
                 self.tr(

@@ -304,6 +304,9 @@ class MixArchivePage(QWidget):
         self.content_splitter.setChildrenCollapsible(False)
         self.content_splitter.addWidget(self.entry_table)
         self.content_splitter.addWidget(self.preview)
+        if preview is not None:
+            # Create VLC's native child only after the preview has its final parent.
+            self.preview.prepare_video_surface()
         self.preview.show()
         self.content_splitter.setStretchFactor(0, 3)
         self.content_splitter.setStretchFactor(1, 2)
@@ -548,6 +551,9 @@ class DirectoryBrowserPage(QWidget):
         self.content_splitter.setChildrenCollapsible(False)
         self.content_splitter.addWidget(self.entry_table)
         self.content_splitter.addWidget(self.preview)
+        if preview is not None:
+            # Create VLC's native child only after the preview has its final parent.
+            self.preview.prepare_video_surface()
         self.preview.show()
         self.content_splitter.setStretchFactor(0, 3)
         self.content_splitter.setStretchFactor(1, 2)
@@ -2594,11 +2600,11 @@ class PreferencesDialog(QDialog):
             palette_use_categories_enabled,
             self,
         )
-        palette_sources_scroll = QScrollArea(self.tabs)
-        palette_sources_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        palette_sources_scroll.setWidgetResizable(True)
-        palette_sources_scroll.setWidget(self.palette_sources)
-        self.tabs.addTab(palette_sources_scroll, self.tr("Palette Sources"))
+        self.palette_sources_tab = QScrollArea(self.tabs)
+        self.palette_sources_tab.setFrameShape(QFrame.Shape.NoFrame)
+        self.palette_sources_tab.setWidgetResizable(True)
+        self.palette_sources_tab.setWidget(self.palette_sources)
+        self.tabs.addTab(self.palette_sources_tab, self.tr("Palette Sources"))
 
         self.system_integration = SystemIntegrationSettingsPage(
             system_integration_state,
@@ -2636,7 +2642,7 @@ class PreferencesDialog(QDialog):
     def accept(self) -> None:
         raw_directory = self.palette_sources.directory_edit.text().strip()
         if raw_directory and not Path(raw_directory).expanduser().is_dir():
-            self.tabs.setCurrentWidget(self.palette_sources)
+            self.tabs.setCurrentWidget(self.palette_sources_tab)
             QMessageBox.warning(
                 self,
                 self.tr("Invalid Game Directory"),
@@ -2644,7 +2650,7 @@ class PreferencesDialog(QDialog):
             )
             return
         if not self.palette_sources.validate():
-            self.tabs.setCurrentWidget(self.palette_sources)
+            self.tabs.setCurrentWidget(self.palette_sources_tab)
             return
         super().accept()
 
@@ -3145,7 +3151,7 @@ class MixBrowserWindow(QMainWindow):
         self.container_layout.addWidget(self.empty_state)
         self.container_layout.addWidget(self.tabs)
         self.setCentralWidget(self.container)
-        # Create VLC's native child while hidden to avoid rebuilding the visible window later.
+        # Preconfigure the preview that will be used by the first page.
         self._prepared_entry_preview = _create_entry_preview(
             self.tabs,
             self._voxel_renderer_resources,
@@ -3163,7 +3169,6 @@ class MixBrowserWindow(QMainWindow):
         self._prepared_entry_preview.set_transparent_index_transparent(
             self._preview_transparent_index_is_transparent
         )
-        self._prepared_entry_preview.prepare_video_surface()
         self._create_split_status_bar()
         self._sync_empty_state()
         self._register_drop_targets(self)
@@ -3565,7 +3570,7 @@ class MixBrowserWindow(QMainWindow):
             self._open_temporary_file_folder
         )
         if initial_tab == "palette":
-            dialog.tabs.setCurrentWidget(dialog.palette_sources)
+            dialog.tabs.setCurrentWidget(dialog.palette_sources_tab)
         self._count_temporary_files(dialog.temporary_files)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             previous_language = self._ui_language
