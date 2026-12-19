@@ -8,6 +8,7 @@ from mix_browser.features.browser.document_data import (
     DocumentPreviewResult,
     decode_document,
 )
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 
 
 # @arch mix-browser.document-preview-pane component | en: Presents decoded document text in the preview area | zh: 在预览区呈现解码后的文档文本
@@ -21,6 +22,7 @@ class DocumentPreviewPane(QWidget):
         self.content.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.content.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.content.setPlaceholderText(self.tr("Select a text document to preview."))
+        install_shape_aware_scrollbars(self.content)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)

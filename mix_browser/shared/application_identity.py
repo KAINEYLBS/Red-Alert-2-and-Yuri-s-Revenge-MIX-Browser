@@ -1,3 +1,5 @@
 APPLICATION_DISPLAY_NAME = "RA2AYRMB"
 APPLICATION_FULL_NAME = "Red Alert 2 and Yuri's Revenge MIX Browser"
 GITHUB_PROJECT_URL = "https://github.com/KAINEYLBS/Red-Alert-2-and-Yuri-s-Revenge-MIX-Browser"
+GITEE_PROJECT_URL = "https://gitee.com/KAINEYLBS/Red-Alert-2-and-Yuri-s-Revenge-MIX-Browser"
+CNBLOGS_NAVIGATION_URL = "https://www.cnblogs.com/KAINEYLB/articles/23941854/RA2AYR"

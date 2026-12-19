@@ -8,6 +8,16 @@ from PySide6.QtCore import QSettings
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
 
 
+PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY = "preview/background/customColor"
+DIALOG_TRANSITIONS_ENABLED_KEY = "ui/dialogTransitionsEnabled"
+SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY = (
+    "preview/shpSegments/disableDropdownWheel"
+)
+SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY = (
+    "preview/shpSegments/presetsExemptFromMultiSelect"
+)
+
+
 # @arch mix-browser.program-directory utility | en: Resolves the directory containing the application executable or source entry point | zh: 解析应用程序或源码入口所在目录
 def application_directory() -> Path:
     if getattr(sys, "frozen", False):

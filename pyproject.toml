@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "ra2-mix-browser"
 dynamic = ["version"]
 description = "A desktop and automation interface for browsing Red Alert 2 and Yuri's Revenge MIX archives"
-# The source distribution has file-scoped, mixed licensing. See the root
-# LICENSE and THIRD_PARTY_NOTICES.md instead of assigning one package-wide grant.
+# This SPDX expression applies to project-authored material. Third-party files
+# retain the separate terms recorded in THIRD_PARTY_NOTICES.md.
+license = "GPL-3.0-or-later"
 license-files = [
     "LICENSE",
-    "LICENSE-GPL-2.0-or-later.txt",
     "LGPL-3.0-only.txt",
     "mix_browser/data/name_sources/xcc/COPYING",
     "docs/licenses/VLC/SOURCE_CODE_OFFER.txt",
@@ -22,6 +22,7 @@ license-files = [
 requires-python = ">=3.10"
 dependencies = [
     "PySide6-Essentials>=6.8",
+    "Pillow>=10.0",
     "mcp>=1.30,<2",
     "pycryptodomex>=3.20",
     "python-vlc>=3.0.21203",

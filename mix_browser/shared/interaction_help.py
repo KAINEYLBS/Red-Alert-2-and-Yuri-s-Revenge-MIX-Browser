@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
+from weakref import ReferenceType, ref
 
-from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -13,15 +15,134 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractButton,
+    QDialog,
     QFrame,
     QGridLayout,
     QLabel,
     QScrollArea,
     QSizePolicy,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
+
+from mix_browser.shared.button_style import ApplicationToolButton as QToolButton
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
+
+
+# @arch mix-browser.question-mark-popup-toggle-filter utility | en: Dismisses help popups on outside clicks while preserving dialog behavior and question-mark toggling | zh: 点击外部时收起帮助弹层，同时保留对话框行为和问号按钮切换
+class _QuestionMarkPopupToggleFilter(QObject):
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._bindings: list[
+            tuple[ReferenceType[QAbstractButton], ReferenceType[QWidget]]
+        ] = []
+
+    def bind(self, button: QAbstractButton, popup: QWidget) -> None:
+        self._bindings = [
+            (button_ref, popup_ref)
+            for button_ref, popup_ref in self._bindings
+            if button_ref() is not button and popup_ref() is not popup
+        ]
+        button_ref = ref(button)
+        popup_ref = ref(popup)
+        self._bindings.append((button_ref, popup_ref))
+        button.destroyed.connect(
+            lambda _object=None, owner_ref=button_ref, target_ref=popup_ref: self._forget_binding(
+                owner_ref,
+                target_ref,
+            )
+        )
+        popup.destroyed.connect(
+            lambda _object=None, owner_ref=button_ref, target_ref=popup_ref: self._forget_binding(
+                owner_ref,
+                target_ref,
+            )
+        )
+
+    def _forget_binding(
+        self,
+        button_ref: ReferenceType[QAbstractButton],
+        popup_ref: ReferenceType[QWidget],
+    ) -> None:
+        self._bindings = [
+            (current_button_ref, current_popup_ref)
+            for current_button_ref, current_popup_ref in self._bindings
+            if current_button_ref is not button_ref
+            and current_popup_ref is not popup_ref
+        ]
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() != QEvent.Type.MouseButtonPress:
+            return super().eventFilter(watched, event)
+
+        if (
+            isinstance(watched, QAbstractButton)
+            and watched.text() == "?"
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            popup = getattr(watched, "_question_mark_popup", None)
+            if popup is not None and popup.isVisible():
+                popup.close()
+                return True
+
+        if not isinstance(watched, QWidget):
+            return super().eventFilter(watched, event)
+        live_bindings = []
+        for button_ref, popup_ref in self._bindings:
+            button = button_ref()
+            popup = popup_ref()
+            if button is None or popup is None:
+                continue
+            live_bindings.append((button_ref, popup_ref, button, popup))
+        self._bindings = [
+            (button_ref, popup_ref)
+            for button_ref, popup_ref, _button, _popup in live_bindings
+        ]
+        for _button_ref, _popup_ref, button, popup in live_bindings:
+            if not popup.isVisible() or isinstance(popup, QDialog):
+                continue
+            if watched is button or button.isAncestorOf(watched):
+                continue
+            if watched is popup or popup.isAncestorOf(watched):
+                continue
+            popup.close()
+        return super().eventFilter(watched, event)
+
+
+def _clear_question_mark_popup_reference(
+    button: QAbstractButton,
+    popup: QWidget,
+) -> None:
+    if getattr(button, "_question_mark_popup", None) is popup:
+        delattr(button, "_question_mark_popup")
+
+
+# @arch mix-browser.bind-question-mark-popup utility | en: Binds a popup to a question-mark button and installs the application-wide toggle policy | zh: 将弹层绑定到问号按钮并启用应用级二次点击收起策略
+def bind_question_mark_popup(
+    button: QAbstractButton,
+    popup: QWidget,
+) -> None:
+    button._question_mark_popup = popup
+    popup.destroyed.connect(
+        lambda _object=None, owner=button, target=popup: _clear_question_mark_popup_reference(
+            owner,
+            target,
+        )
+    )
+    application = QApplication.instance()
+    if application is None:
+        return
+    event_filter = getattr(
+        application,
+        "_question_mark_popup_toggle_filter",
+        None,
+    )
+    if event_filter is None:
+        event_filter = _QuestionMarkPopupToggleFilter(application)
+        application._question_mark_popup_toggle_filter = event_filter
+        application.installEventFilter(event_filter)
+    event_filter.bind(button, popup)
 
 
 # @arch mix-browser.interaction-help-entry model | en: Describes one registered user interaction and its help category | zh: 描述一项已登记的用户交互及其帮助类别
@@ -102,10 +223,15 @@ class InteractionHelpCatalog:
         self,
         *,
         group: str | None = None,
+        entry_ids: Collection[str] | None = None,
     ) -> tuple[InteractionHelpEntry, ...]:
         entries = tuple(self._entries.values())
-        if group is None:
+        if entry_ids is not None:
+            entries = tuple(entry for entry in entries if entry.entry_id in entry_ids)
+        if group is None and entry_ids is None:
             return tuple(entry for entry in entries if entry.include_in_global_guide)
+        if group is None:
+            return entries
         return tuple(entry for entry in entries if entry.group == group)
 
 
@@ -132,10 +258,11 @@ class InteractionHelpPopup(QFrame):
         parent: QWidget | None = None,
         *,
         group: str | None = None,
+        entry_ids: Collection[str] | None = None,
     ) -> None:
         super().__init__(
             parent,
-            Qt.WindowType.Popup
+            Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint,
         )
@@ -147,6 +274,7 @@ class InteractionHelpPopup(QFrame):
         self.setFixedWidth(420)
         self._catalog = catalog
         self._group = group
+        self._entry_ids = entry_ids
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 13)
@@ -181,6 +309,7 @@ class InteractionHelpPopup(QFrame):
         self._rows_layout.setColumnMinimumWidth(0, 142)
         self._rows_layout.setColumnStretch(1, 1)
         self._scroll_area.setWidget(self._rows_widget)
+        install_shape_aware_scrollbars(self._scroll_area)
         layout.addWidget(self._scroll_area)
         self._refresh_entries()
 
@@ -234,11 +363,18 @@ class InteractionHelpPopup(QFrame):
             if widget is not None:
                 widget.deleteLater()
 
-        entries = self._catalog.entries(group=self._group)
+        entries = self._catalog.entries(
+            group=self._group,
+            entry_ids=self._entry_ids,
+        )
         row = 0
         current_group: str | None = None
         for entry in entries:
-            if self._group is None and entry.group != current_group:
+            if (
+                self._group is None
+                and self._entry_ids is None
+                and entry.group != current_group
+            ):
                 current_group = entry.group
                 group_label = QLabel(current_group, self._rows_widget)
                 group_label.setObjectName("InteractionHelpGroup")
@@ -313,6 +449,7 @@ class InteractionHelpButton(QToolButton):
         parent: QWidget | None = None,
         *,
         group: str | None = None,
+        entry_ids: Collection[str] | None = None,
         size: int = 22,
         align_popup_right: bool = True,
     ) -> None:
@@ -329,7 +466,9 @@ class InteractionHelpButton(QToolButton):
             title,
             self,
             group=group,
+            entry_ids=entry_ids,
         )
+        bind_question_mark_popup(self, self._popup)
         self.clicked.connect(self.show_help)
 
     def show_help(self) -> None:

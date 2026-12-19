@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QT_TRANSLATE_NOOP
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextBrowser, QVBoxLayout
+from PySide6.QtWidgets import QTextBrowser, QVBoxLayout
+
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+)
+from mix_browser.shared.window_chrome import ApplicationDialog as QDialog
+
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 
 
 _GUIDE_HTML = QT_TRANSLATE_NOOP("PaletteNamingGuideDialog", """
@@ -211,6 +218,7 @@ class PaletteNamingGuideDialog(QDialog):
         self.setMinimumSize(560, 400)
 
         guide = QTextBrowser(self)
+        install_shape_aware_scrollbars(guide)
         guide.setOpenExternalLinks(True)
         guide.setHtml(self.tr(_GUIDE_HTML))
 

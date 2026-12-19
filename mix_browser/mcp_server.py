@@ -9,6 +9,12 @@ from mcp.server.fastmcp import Audio, FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 
 from mix_browser.app.api import MixBrowserApplication
+from mix_browser.features.browser.asset_preview import DEFAULT_SHP_SHADOW_COLOR
+from mix_browser.features.browser.shp_frame_export import (
+    DEFAULT_MINIMUM_FRAME_DIGITS,
+    ShpFrameExportOptions,
+    parse_frame_exclusion_ranges,
+)
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
 from mix_browser.shared.application_errors import ApplicationApiError
 
@@ -316,6 +322,118 @@ def create_server(application: MixBrowserApplication | None = None) -> FastMCP:
     def detect_file_type(path: str) -> dict[str, object]:
         """Detect a file's content type without relying only on its extension."""
         return _tool_call(lambda: api.detect_file_type(Path(path)))
+
+    # @arch mix-browser.mcp-export-shp-frames tool | en: Exports selected indexed SHP frames to image files | zh: 将所选索引色 SHP 帧导出为图片文件
+    @server.tool()
+    def export_shp_frames(
+        path: str,
+        destination_directory: str,
+        entry_id: int | None = None,
+        parent_entry_ids: list[int] | None = None,
+        game_directory: str | None = None,
+        palette_theater: str = "auto",
+        palette_library: list[dict[str, str]] | None = None,
+        palette_index: int | None = None,
+        frame_start: int = 1,
+        frame_end: int | None = None,
+        excluded_frame_ranges: list[str] | None = None,
+        filename_prefix: str | None = None,
+        separator: str = "_",
+        numbering: str = "minimum-four",
+        minimum_frame_digits: int = DEFAULT_MINIMUM_FRAME_DIGITS,
+        image_format: str = "png",
+        image_quality: int = 90,
+        animation_frame_duration_ms: int = 100,
+        animation_loop_enabled: bool = True,
+        loop_animation: bool | None = None,
+        animation_frame_rate: int | None = None,
+        animation_timing_mode: str = "auto",
+        animation_game_mode: str = "single-player",
+        animation_speed_level: int = 5,
+        animation_custom_speed_fps: int = 60,
+        png_compression: int = 75,
+        tiff_compression: int = 1,
+        gif_colors: int = 256,
+        create_subfolder: bool = True,
+        transparent_index: bool = True,
+        combine_shadow_frames: bool = False,
+        exclude_empty_frames: bool = False,
+        shadow_color: str = DEFAULT_SHP_SHADOW_COLOR,
+        overwrite: bool = False,
+        game: str | None = None,
+    ) -> dict[str, object]:
+        """Export separate images, timed WebP/GIF animations, or multi-page TIFF.
+
+        RA2/YR timing reads the selected asset's Rate and Normalized rules when
+        a game directory is provided. The selected animation speed profile
+        converts game-tick delays and is also used when a frame interval is
+        unresolved.
+        RandomRate variation remains engine-specific.
+        Set animation_loop_enabled to false to play GIF/WebP output once.
+        loop_animation is retained as a compatibility alias. Set
+        minimum_frame_digits to choose the minimum filename width when
+        numbering is "minimum-four".
+        exclude_empty_frames omits frames with no image data; with shadow
+        merging, a frame is omitted only when both paired frames are empty.
+        """
+        library_rules = []
+        for rule in palette_library or ():
+            if not rule.get("path"):
+                raise ToolError("invalid_input: each palette library item requires a path")
+            library_rules.append((Path(rule["path"]), rule.get("asset_pattern", "")))
+        try:
+            excluded_ranges = tuple(
+                item
+                for value in excluded_frame_ranges or ()
+                for item in parse_frame_exclusion_ranges(value)
+            )
+        except ValueError as exc:
+            raise ToolError(f"invalid_input: {exc}") from exc
+        options = ShpFrameExportOptions(
+            destination_directory=Path(destination_directory),
+            frame_start=frame_start,
+            frame_end=frame_end,
+            excluded_frame_ranges=excluded_ranges,
+            filename_prefix=filename_prefix,
+            separator=separator,
+            numbering=numbering,
+            minimum_frame_digits=minimum_frame_digits,
+            image_format=image_format,
+            image_quality=image_quality,
+            animation_frame_duration_ms=animation_frame_duration_ms,
+            animation_loop_enabled=(
+                bool(loop_animation)
+                if loop_animation is not None
+                else bool(animation_loop_enabled)
+            ),
+            animation_frame_rate=animation_frame_rate,
+            animation_timing_mode=animation_timing_mode,
+            animation_game_mode=animation_game_mode,
+            animation_speed_level=animation_speed_level,
+            animation_custom_speed_fps=animation_custom_speed_fps,
+            png_compression=png_compression,
+            tiff_compression=tiff_compression,
+            gif_colors=gif_colors,
+            create_subfolder=create_subfolder,
+            transparent_index=transparent_index,
+            combine_shadow_frames=combine_shadow_frames,
+            exclude_empty_frames=exclude_empty_frames,
+            shadow_color=shadow_color,
+            overwrite=overwrite,
+        )
+        return _tool_call(
+            lambda: api.export_shp_frames_from_source(
+                Path(path),
+                options,
+                entry_id=entry_id,
+                parent_entry_ids=tuple(parent_entry_ids or ()),
+                game_directory=Path(game_directory) if game_directory else None,
+                palette_theater=palette_theater,
+                palette_library=tuple(library_rules),
+                palette_index=palette_index,
+                name_game=game,
+            )
+        )
 
     # @arch mix-browser.mcp-preview tool | en: Previews text and game assets without opening the desktop interface | zh: 不打开桌面界面预览文本与游戏资源
     @server.tool()

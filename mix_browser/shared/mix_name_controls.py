@@ -4,9 +4,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
     QVBoxLayout,
 )
+
+from mix_browser.shared.button_style import ApplicationPushButton as QPushButton
 
 
 # @arch mix-browser.mix-name-template-controls utility | en: Adds RA2 and Yuri's Revenge MIX name quick-fill controls and loading-priority guidance | zh: 添加 RA2 与尤里的复仇 MIX 名称快速填充控件及加载优先级说明

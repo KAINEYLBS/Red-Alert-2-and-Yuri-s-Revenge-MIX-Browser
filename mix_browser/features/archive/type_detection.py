@@ -26,22 +26,17 @@ MIX_CONTAINER_SUFFIXES = frozenset(
 )
 
 
-# @arch mix-browser.detect-content-type-for-suffix utility | en: Applies confirmed extension-specific content type overrides | zh: 应用已确认的扩展名内容类型覆盖规则
+# @arch mix-browser.detect-content-type-for-suffix utility | en: Prefers recognized file content and falls back to confirmed suffix overrides | zh: 优先识别文件内容，并在无法识别时回退到已确认的扩展名覆盖规则
 def detect_content_type_for_suffix(
     prefix: bytes,
     file_size: int,
     suffix: str,
 ) -> str | None:
     detected_type = detect_content_type(prefix, file_size)
-    expected_type = CONTENT_TYPE_SUFFIX_OVERRIDES.get(suffix.casefold())
-    if expected_type is not None and detected_type != expected_type:
-        return None
-    return detected_type
+    return detected_type or CONTENT_TYPE_SUFFIX_OVERRIDES.get(suffix.casefold())
 
 
 def detect_content_type(prefix: bytes, file_size: int) -> str | None:
-    if _looks_like_mix(prefix, file_size):
-        return "MIX"
     if prefix.startswith(b"XCC by Olaf van der Spek"):
         return "DAT"
     if prefix.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -54,6 +49,10 @@ def detect_content_type(prefix: bytes, file_size: int) -> str | None:
         return "BMP"
     if prefix.startswith(b"DDS "):
         return "DDS"
+    if prefix.startswith(b"RIFF") and len(prefix) >= 12 and prefix[8:12] == b"WEBP":
+        return "WEBP"
+    if prefix.startswith((b"II*\x00", b"MM\x00*")):
+        return "TIFF"
     if prefix.startswith(b"Voxel Animation"):
         return "VXL"
     if prefix[:4] in _BINK_SIGNATURES:
@@ -100,7 +99,15 @@ def detect_content_type(prefix: bytes, file_size: int) -> str | None:
         return "SHP"
     if prefix.startswith(b"MZ"):
         return _detect_pe_type(prefix)
-    return _detect_text_type(prefix)
+    text_type = _detect_text_type(prefix)
+    if text_type is not None:
+        return text_type
+    # Check MIX after recognizable signatures and text. MIX headers are compact
+    # binary tables and can otherwise make unrelated file headers look like a
+    # valid entry count when classification cannot trust the suffix.
+    if _looks_like_mix(prefix, file_size):
+        return "MIX"
+    return None
 
 
 def _looks_like_shp(prefix: bytes, file_size: int) -> bool:

@@ -32,14 +32,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QSizePolicy,
     QStyle,
     QStyleOptionButton,
@@ -66,10 +63,19 @@ from mix_browser.shared.semantic_colors import (
     set_semantic_status_style,
 )
 from mix_browser.shared.table_row_delegate import ApplicationTableRowDelegate
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 from mix_browser.shared.task_progress_dialog import (
     ProgressMode,
     TaskProgressController,
     TaskProgressDialog,
+)
+from mix_browser.shared.user_preferences import UserPreferenceSettings
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+)
+from mix_browser.shared.window_chrome import (
+    ApplicationDialog as QDialog,
+    ApplicationMessageBox as QMessageBox,
 )
 
 
@@ -530,7 +536,7 @@ class ShellBasicOperationDialog(QDialog):
         application_api: MixBrowserApplication,
         progress_controller: TaskProgressController,
         executor: ThreadPoolExecutor,
-        settings: QSettings,
+        settings: QSettings | UserPreferenceSettings,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -574,6 +580,7 @@ class ShellBasicOperationDialog(QDialog):
         self._status.setProperty("visualRole", "description")
 
         self._table = QTableView(self)
+        install_shape_aware_scrollbars(self._table)
         self._file_model = _OperationFileModel(
             self._rows,
             (
@@ -659,7 +666,7 @@ class ShellBasicOperationDialog(QDialog):
         return self._operation == "extract-containers"
 
     def _save_issues_only_preference(self, checked: bool) -> None:
-        self._settings.setValue(self._SHOW_ONLY_ON_ISSUES_KEY, checked)
+        self._settings.set_preference(self._SHOW_ONLY_ON_ISSUES_KEY, checked)
         self._settings.sync()
 
     def start_without_dialog(self) -> None:
@@ -979,6 +986,7 @@ class ShellBasicOperationDialog(QDialog):
                 overwrite=self._overwrite,
                 cancellation_requested=self._cancellation.is_set,
             ),
+            toast_subject=self.tr("MIX Archive"),
         )
 
     def _start_extract(self) -> None:
@@ -990,9 +998,17 @@ class ShellBasicOperationDialog(QDialog):
                 self._destination_directory,
                 cancellation_requested=self._cancellation.is_set,
             ),
+            toast_subject=self.tr("Containers"),
         )
 
-    def _begin_operation(self, title: str, message: str, work) -> None:
+    def _begin_operation(
+        self,
+        title: str,
+        message: str,
+        work,
+        *,
+        toast_subject: str,
+    ) -> None:
         self._cancellation.clear()
         self._progress_unavailable = False
         self._pending_work = work
@@ -1006,6 +1022,7 @@ class ShellBasicOperationDialog(QDialog):
             self._progress_controller,
             title,
             message,
+            toast_subject=toast_subject,
             mode=ProgressMode.INDETERMINATE,
             cancel_callback=self._request_cancellation,
             cancelable=True,
@@ -1069,16 +1086,29 @@ class ShellBasicOperationDialog(QDialog):
 
     def _finish_operation(self, future: Future) -> None:
         self._future = None
+        completion_message = self.tr("Completed.")
+        completion_kind = "success"
         try:
             result = future.result()
         except InterruptedError:
             self._set_status(self.tr("Operation cancelled."), valid=False)
             self._result_code = 1
+            completion_message = self.tr("Cancelled.")
+            completion_kind = "info"
         except Exception as exc:
             self._set_status(self.tr("Operation failed: {0}").format(exc), valid=False)
             self._result_code = 1
+            completion_message = self.tr("Failed.")
+            completion_kind = "error"
         else:
             self._show_result(result)
+            if self._result_code != 0:
+                if result.get("source_move_cancelled"):
+                    completion_message = self.tr("Cancelled.")
+                    completion_kind = "info"
+                else:
+                    completion_message = self.tr("Failed.")
+                    completion_kind = "error"
         self._completed = True
         self._action_button.setText(self.tr("Close"))
         self._action_button.setEnabled(True)
@@ -1093,13 +1123,10 @@ class ShellBasicOperationDialog(QDialog):
         progress = self._progress
         self._automatic_success_waiting = automatic_success and progress is not None
         if progress is not None:
-            if automatic_success:
-                progress.finish(
-                    self.tr("Completed."),
-                    dismiss_delay_ms=500,
-                )
-            else:
-                progress.finish()
+            progress.finish(
+                completion_message,
+                completion_kind=completion_kind,
+            )
         if self._automatic_operation:
             if self._result_code == 0 and not self._progress_unavailable:
                 if not self._automatic_success_waiting:
@@ -1177,7 +1204,12 @@ class ShellBasicOperationDialog(QDialog):
             return
         self._pending_work = None
         if self._progress is not None:
-            self._progress.finish()
+            self._progress.finish(
+                self.tr("Cancelled."),
+                completion_kind="info",
+                show_toast=False,
+                dismiss_delay_ms=0,
+            )
 
 
 def _common_parent(paths: tuple[Path, ...]) -> Path | None:

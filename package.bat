@@ -30,7 +30,7 @@ if errorlevel 1 (
     set "EXIT_CODE=1"
     goto :finish
 )
-"%PYTHON%" -c "import platform, ssl; from importlib.metadata import version; from tools.console import write_status; expected={'PySide6-Essentials':'6.11.1','shiboken6':'6.11.1','python-vlc':'3.0.21203','pyinstaller':'6.20.0','pycryptodomex':'3.23.0','cffi':'2.1.1','pycparser':'3.12','setuptools':'84.0.0','packaging':'26.3','typing-extensions':'4.16.0'}; actual={name:version(name) for name in expected}; failures=[name + ': expected ' + wanted + ', found ' + actual[name] for name,wanted in expected.items() if actual[name] != wanted]; failures += [] if platform.python_version() == '3.14.7' else ['CPython: expected 3.14.7, found ' + platform.python_version()]; failures += [] if ssl.OPENSSL_VERSION.startswith('OpenSSL 3.5.7 ') else ['OpenSSL: expected 3.5.7, found ' + ssl.OPENSSL_VERSION]; write_status('Reviewed package versions matched.' if not failures else '; '.join(failures), 'green' if not failures else 'red'); raise SystemExit(bool(failures))"
+"%PYTHON%" -c "import platform, ssl; from importlib.metadata import version; from tools.console import write_status; expected={'PySide6-Essentials':'6.11.1','shiboken6':'6.11.1','python-vlc':'3.0.21203','pyinstaller':'6.20.0','pycryptodomex':'3.23.0','Pillow':'13.0.0','cffi':'2.1.1','pycparser':'3.12','setuptools':'84.0.0','packaging':'26.3','typing-extensions':'4.16.0'}; actual={name:version(name) for name in expected}; failures=[name + ': expected ' + wanted + ', found ' + actual[name] for name,wanted in expected.items() if actual[name] != wanted]; failures += [] if platform.python_version() == '3.14.7' else ['CPython: expected 3.14.7, found ' + platform.python_version()]; failures += [] if ssl.OPENSSL_VERSION.startswith('OpenSSL 3.5.7 ') else ['OpenSSL: expected 3.5.7, found ' + ssl.OPENSSL_VERSION]; write_status('Reviewed package versions matched.' if not failures else '; '.join(failures), 'green' if not failures else 'red'); raise SystemExit(bool(failures))"
 if errorlevel 1 (
     call :write_status Red "The Python environment does not match the reviewed component versions in THIRD_PARTY_NOTICES.md."
     set "EXIT_CODE=1"
@@ -112,6 +112,7 @@ if errorlevel 1 (
     goto :finish
 )
 
+rem logging.handlers optionally imports the unused NTEventLogHandler and its pywin32 dependency tree.
 "%PYTHON%" -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -121,6 +122,8 @@ if errorlevel 1 (
     --icon "%~dp0mix_browser\data\icons\MIX-EXE.ico" ^
     --additional-hooks-dir "%~dp0tools\pyinstaller_hooks" ^
     --exclude-module vlc ^
+    --exclude-module win32evtlog ^
+    --exclude-module win32evtlogutil ^
     --exclude-module PySide6.QtMultimedia ^
     --exclude-module PySide6.QtMultimediaWidgets ^
     --exclude-module PySide6.QtPdf ^
@@ -159,6 +162,16 @@ if not exist "%DIST_ROOT%\RA2AYRMB\_internal\PySide6\plugins\styles\qmodernwindo
     set "EXIT_CODE=1"
     goto :finish
 )
+if not exist "%DIST_ROOT%\RA2AYRMB\_internal\PySide6\plugins\imageformats\qsvg.dll" (
+    call :write_status Red "Packaging omitted the Qt SVG image plugin required to render SVG controls and checkbox indicators."
+    set "EXIT_CODE=1"
+    goto :finish
+)
+if not exist "%DIST_ROOT%\RA2AYRMB\_internal\PySide6\plugins\iconengines\qsvgicon.dll" (
+    call :write_status Red "Packaging omitted the Qt SVG icon engine required to render SVG icons at their requested sizes."
+    set "EXIT_CODE=1"
+    goto :finish
+)
 if exist "%DIST_ROOT%\RA2AYRMB\_internal\setuptools\_vendor\jaraco\text\Lorem ipsum.txt" (
     call :write_status Red "Packaging included an unused setuptools Lorem ipsum sample file."
     set "EXIT_CODE=1"
@@ -182,9 +195,6 @@ set "LICENSE_ROOT=%DIST_ROOT%\RA2AYRMB\licenses"
 if not exist "%LICENSE_ROOT%" mkdir "%LICENSE_ROOT%"
 if errorlevel 1 goto :license_copy_failed
 
-copy /b "%~dp0LICENSE" "%LICENSE_ROOT%\RA2AYRMB-MIT.txt" >nul
-if errorlevel 1 goto :license_copy_failed
-if not exist "%LICENSE_ROOT%\RA2AYRMB-MIT.txt" goto :license_copy_failed
 copy /b "%~dp0THIRD_PARTY_NOTICES.md" "%LICENSE_ROOT%\THIRD_PARTY_NOTICES.md" >nul
 if errorlevel 1 goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\THIRD_PARTY_NOTICES.md" goto :license_copy_failed
@@ -221,6 +231,19 @@ for /d %%D in (.venv\Lib\site-packages\pycryptodomex-*.dist-info) do (
 )
 if not defined PYCRYPTODOMEX_LICENSE_FOUND goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\pycryptodomex-LICENSE.rst" goto :license_copy_failed
+
+set "PILLOW_LICENSE_FOUND="
+for /d %%D in (.venv\Lib\site-packages\pillow-*.dist-info) do (
+    if exist "%%D\licenses\LICENSE" (
+        if not exist "%LICENSE_ROOT%\Pillow" mkdir "%LICENSE_ROOT%\Pillow"
+        if errorlevel 1 goto :license_copy_failed
+        copy /b "%%D\licenses\LICENSE" "%LICENSE_ROOT%\Pillow\LICENSE" >nul
+        if errorlevel 1 goto :license_copy_failed
+        set "PILLOW_LICENSE_FOUND=1"
+    )
+)
+if not defined PILLOW_LICENSE_FOUND goto :license_copy_failed
+if not exist "%LICENSE_ROOT%\Pillow\LICENSE" goto :license_copy_failed
 
 set "PYINSTALLER_LICENSE_FOUND="
 for /d %%D in (.venv\Lib\site-packages\pyinstaller-*.dist-info) do (
@@ -280,7 +303,7 @@ if errorlevel 8 goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\GPL-3.0.txt" goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\RA2AYRMB-WINDOWS-DISTRIBUTION.txt" goto :license_copy_failed
 if not exist "%LICENSE_ROOT%\CORRESPONDING_SOURCE_OFFER.txt" goto :license_copy_failed
-for %%F in (Qt\THIRD-PARTY-NOTICES.md Qt\Apache-2.0.txt Qt\BLAKE2-COPYING.txt Qt\BSD-2-Clause.txt Qt\BSD-3-Clause.txt Qt\CC0-1.0.txt Qt\double-conversion-LICENSE.txt Qt\FTL.txt Qt\harfbuzz-COPYING.txt Qt\ICC-LICENSE.txt Qt\IJG.txt Qt\libjpeg-LICENSE.txt Qt\Libpng.txt Qt\libpng-2.0.txt Qt\MIT.txt Qt\MIT-open-group.txt Qt\MPL-2.0.txt Qt\PCRE2-BSD-3-Clause-Exception.txt Qt\SHA1-Public-Domain.txt Qt\Zlib.txt Microsoft\REDIST.txt Microsoft\Visual-C++-Redistributable.md Python\Expat-COPYING.txt Python\libmpdec-LICENSE.txt Python\Unicode-LICENSE.txt Python\zlib-ng-LICENSE.txt packaging\LICENSE packaging\LICENSE.APACHE packaging\LICENSE.BSD typing_extensions\LICENSE python-vlc\COPYING VLC\COPYING.LIB VLC\SOURCE_CODE_OFFER.txt Lucide\ISC.txt setuptools\LICENSE setuptools-vendor\backports.tarfile-1.2.0.dist-info\LICENSE setuptools-vendor\jaraco.text-4.0.0.dist-info\LICENSE setuptools-vendor\jaraco_context-6.1.0.dist-info\licenses\LICENSE setuptools-vendor\jaraco_functools-4.4.0.dist-info\licenses\LICENSE setuptools-vendor\more_itertools-10.8.0.dist-info\licenses\LICENSE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE.APACHE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE.BSD setuptools-vendor\tomli-2.4.0.dist-info\licenses\LICENSE setuptools-vendor\wheel-0.46.3.dist-info\licenses\LICENSE.txt) do (
+for %%F in (Pillow\LICENSE Qt\THIRD-PARTY-NOTICES.md Qt\Apache-2.0.txt Qt\BLAKE2-COPYING.txt Qt\BSD-2-Clause.txt Qt\BSD-3-Clause.txt Qt\CC0-1.0.txt Qt\double-conversion-LICENSE.txt Qt\FTL.txt Qt\harfbuzz-COPYING.txt Qt\ICC-LICENSE.txt Qt\IJG.txt Qt\libjpeg-LICENSE.txt Qt\Libpng.txt Qt\libpng-2.0.txt Qt\MIT.txt Qt\MIT-open-group.txt Qt\MPL-2.0.txt Qt\PCRE2-BSD-3-Clause-Exception.txt Qt\SHA1-Public-Domain.txt Qt\Zlib.txt Microsoft\REDIST.txt Microsoft\Visual-C++-Redistributable.md Python\Expat-COPYING.txt Python\libmpdec-LICENSE.txt Python\Unicode-LICENSE.txt Python\zlib-ng-LICENSE.txt packaging\LICENSE packaging\LICENSE.APACHE packaging\LICENSE.BSD typing_extensions\LICENSE python-vlc\COPYING VLC\COPYING.LIB VLC\SOURCE_CODE_OFFER.txt Lucide\ISC.txt setuptools\LICENSE setuptools-vendor\backports.tarfile-1.2.0.dist-info\LICENSE setuptools-vendor\jaraco.text-4.0.0.dist-info\LICENSE setuptools-vendor\jaraco_context-6.1.0.dist-info\licenses\LICENSE setuptools-vendor\jaraco_functools-4.4.0.dist-info\licenses\LICENSE setuptools-vendor\more_itertools-10.8.0.dist-info\licenses\LICENSE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE.APACHE setuptools-vendor\packaging-26.0.dist-info\licenses\LICENSE.BSD setuptools-vendor\tomli-2.4.0.dist-info\licenses\LICENSE setuptools-vendor\wheel-0.46.3.dist-info\licenses\LICENSE.txt) do (
     if not exist "%LICENSE_ROOT%\%%F" goto :license_copy_failed
 )
 copy /b "%~dp0docs\vlc_runtime_licenses.md" "%LICENSE_ROOT%\VLC\PLUGIN_LICENSES.md" >nul

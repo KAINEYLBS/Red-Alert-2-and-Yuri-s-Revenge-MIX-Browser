@@ -11,6 +11,14 @@ from mix_browser.features.archive.name_catalog import (
     DEFAULT_MIX_NAME_GAME,
     MIX_NAME_GAME_KEYS,
 )
+from mix_browser.features.browser.asset_preview import DEFAULT_SHP_SHADOW_COLOR
+from mix_browser.features.browser.shp_frame_export import (
+    DEFAULT_MINIMUM_FRAME_DIGITS,
+    MAX_MINIMUM_FRAME_DIGITS,
+    ShpFrameExportOptions,
+    SUPPORTED_SHP_FRAME_IMAGE_FORMATS,
+    parse_frame_exclusion_ranges,
+)
 from mix_browser.shared.application_errors import ApplicationApiError
 
 
@@ -28,6 +36,8 @@ _USAGE_ERROR_CODES = frozenset(
         "entry_exists",
         "output_exists",
         "output_required",
+        "unsupported_format",
+        "palette_unavailable",
         "invalid_palette_library",
         "unsupported_root",
         "unsupported_platform",
@@ -219,6 +229,140 @@ def build_parser() -> argparse.ArgumentParser:
     preview_parser.add_argument("--encoding")
     preview_parser.add_argument("--output", type=Path, help="Output path for rendered image or media data")
 
+    export_shp = commands.add_parser(
+        "export-shp-frames",
+        help="Export selected frames from a TS/RA2 SHP sprite",
+    )
+    export_shp.add_argument("path", type=Path)
+    export_shp.add_argument("destination", type=Path)
+    export_shp.add_argument("--entry-id", type=_entry_id)
+    export_shp.add_argument("--parent-entry-id", action="append", type=_entry_id, default=[])
+    export_shp.add_argument("--game-directory", type=Path)
+    export_shp.add_argument(
+        "--palette-theater",
+        choices=("auto", "tem", "sno", "urb", "des", "lun", "ubn"),
+        default="auto",
+    )
+    export_shp.add_argument("--palette-library", type=Path)
+    export_shp.add_argument("--palette-index", type=int)
+    export_shp.add_argument("--frame-start", type=int, default=1)
+    export_shp.add_argument("--frame-end", type=int)
+    export_shp.add_argument(
+        "--exclude-frames",
+        action="append",
+        default=[],
+        metavar="FRAME-LIST",
+        help=(
+            "frame numbers or ranges to exclude; punctuation, symbols, or "
+            "whitespace may separate entries (e.g. 3,7-9 or 3、7–9)"
+        ),
+    )
+    export_shp.add_argument(
+        "--combine-shadow-frames",
+        action="store_true",
+        help="merge the second half of SHP frames beneath the first half",
+    )
+    export_shp.add_argument(
+        "--exclude-empty-frames",
+        action="store_true",
+        help=(
+            "omit SHP frames with no image data; with shadow merging, a frame "
+            "is empty only when both paired frames are empty"
+        ),
+    )
+    export_shp.add_argument(
+        "--shadow-color",
+        default=DEFAULT_SHP_SHADOW_COLOR,
+        metavar="#RRGGBB",
+        help="RGB color for SHP shadow pixels; opacity remains fixed",
+    )
+    export_shp.add_argument("--prefix")
+    export_shp.add_argument("--separator", default="_")
+    export_shp.add_argument(
+        "--numbering",
+        choices=("minimum-four", "fit"),
+        default="minimum-four",
+    )
+    export_shp.add_argument(
+        "--minimum-frame-digits",
+        type=int,
+        default=DEFAULT_MINIMUM_FRAME_DIGITS,
+        metavar=f"1-{MAX_MINIMUM_FRAME_DIGITS}",
+        help="Minimum frame-number width when --numbering=minimum-four (default: 4)",
+    )
+    export_shp.add_argument(
+        "--format",
+        choices=SUPPORTED_SHP_FRAME_IMAGE_FORMATS,
+        default="png",
+        help="PNG/BMP/JPEG: one file per frame; WebP/GIF: one animation; TIFF: one multi-page file",
+    )
+    export_shp.add_argument("--image-quality", type=int, default=90, metavar="1-100")
+    export_shp.add_argument(
+        "--animation-frame-duration-ms",
+        type=int,
+        default=100,
+        metavar="1-10000",
+        help="GIF/WebP fixed frame duration in milliseconds; GIF uses 10 ms increments",
+    )
+    export_shp.add_argument(
+        "--play-once",
+        dest="animation_loop_enabled",
+        action="store_false",
+        default=True,
+        help="Play a GIF/WebP animation once instead of looping indefinitely",
+    )
+    export_shp.add_argument(
+        "--animation-frame-rate",
+        type=int,
+        default=None,
+        metavar="FPS",
+        help="Finite GIF/WebP frame rate; GIF supports up to 100 FPS and WebP up to 1000 FPS",
+    )
+    export_shp.add_argument(
+        "--animation-timing",
+        choices=("auto", "fixed-duration", "frame-rate", "ra2yr"),
+        default="auto",
+        help="Animation timing source: fixed duration, finite FPS, or RA2/YR rules",
+    )
+    export_shp.add_argument(
+        "--animation-game-mode",
+        choices=("single-player", "multiplayer"),
+        default="single-player",
+        help="RA2/YR game mode used by --animation-timing=ra2yr",
+    )
+    export_shp.add_argument(
+        "--animation-speed-level",
+        type=int,
+        choices=range(7),
+        default=5,
+        help="RA2/YR speed level used by --animation-timing=ra2yr",
+    )
+    export_shp.add_argument(
+        "--animation-custom-speed-fps",
+        type=int,
+        default=60,
+        metavar="FPS",
+        help="Finite target FPS for single-player level 6 in RA2/YR timing mode",
+    )
+    export_shp.add_argument(
+        "--png-compression",
+        type=int,
+        default=75,
+        metavar="0-100",
+        help="PNG compression level (0 none, 100 maximum)",
+    )
+    export_shp.add_argument(
+        "--tiff-compression",
+        type=int,
+        choices=(0, 1, 2),
+        default=1,
+        help="TIFF compression: 0 none, 1 LZW, 2 PackBits RLE",
+    )
+    export_shp.add_argument("--gif-colors", type=int, default=256, metavar="2-256")
+    export_shp.add_argument("--opaque-index-zero", action="store_true")
+    export_shp.add_argument("--no-subfolder", action="store_true")
+    export_shp.add_argument("--overwrite", action="store_true")
+
     integration_parser = commands.add_parser(
         "system-integration",
         help="Inspect and manage Windows Explorer integration",
@@ -384,18 +528,7 @@ def _dispatch(application: MixBrowserApplication, arguments: argparse.Namespace)
             max_results=arguments.max_results,
         )
     if arguments.command == "preview":
-        palette_library = ()
-        if arguments.palette_library is not None:
-            try:
-                raw_rules = json.loads(arguments.palette_library.read_text(encoding="utf-8"))
-                if not isinstance(raw_rules, list):
-                    raise ValueError("Palette library JSON must contain a list.")
-                palette_library = tuple(
-                    (Path(item["path"]), str(item.get("asset_pattern", "")))
-                    for item in raw_rules
-                )
-            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                raise ApplicationApiError("invalid_palette_library", str(exc)) from exc
+        palette_library = _read_palette_library(arguments.palette_library)
         return application.preview(
             arguments.path,
             entry_id=arguments.entry_id,
@@ -406,6 +539,52 @@ def _dispatch(application: MixBrowserApplication, arguments: argparse.Namespace)
             frame_index=arguments.frame_index,
             palette_index=arguments.palette_index,
             encoding=arguments.encoding,
+        )
+    if arguments.command == "export-shp-frames":
+        palette_library = _read_palette_library(arguments.palette_library)
+        excluded_ranges = tuple(
+            item
+            for value in arguments.exclude_frames
+            for item in parse_frame_exclusion_ranges(value)
+        )
+        options = ShpFrameExportOptions(
+            destination_directory=arguments.destination,
+            frame_start=arguments.frame_start,
+            frame_end=arguments.frame_end,
+            excluded_frame_ranges=excluded_ranges,
+            filename_prefix=arguments.prefix,
+            separator=arguments.separator,
+            numbering=arguments.numbering,
+            minimum_frame_digits=arguments.minimum_frame_digits,
+            image_format=arguments.format,
+            image_quality=arguments.image_quality,
+            animation_frame_duration_ms=arguments.animation_frame_duration_ms,
+            animation_loop_enabled=arguments.animation_loop_enabled,
+            animation_frame_rate=arguments.animation_frame_rate,
+            animation_timing_mode=arguments.animation_timing,
+            animation_game_mode=arguments.animation_game_mode,
+            animation_speed_level=arguments.animation_speed_level,
+            animation_custom_speed_fps=arguments.animation_custom_speed_fps,
+            png_compression=arguments.png_compression,
+            tiff_compression=arguments.tiff_compression,
+            gif_colors=arguments.gif_colors,
+            create_subfolder=not arguments.no_subfolder,
+            transparent_index=not arguments.opaque_index_zero,
+            combine_shadow_frames=arguments.combine_shadow_frames,
+            exclude_empty_frames=arguments.exclude_empty_frames,
+            shadow_color=arguments.shadow_color,
+            overwrite=arguments.overwrite,
+        )
+        return application.export_shp_frames_from_source(
+            arguments.path,
+            options,
+            entry_id=arguments.entry_id,
+            parent_entry_ids=tuple(arguments.parent_entry_id),
+            game_directory=arguments.game_directory,
+            palette_theater=arguments.palette_theater,
+            palette_library=palette_library,
+            palette_index=arguments.palette_index,
+            name_game=arguments.game,
         )
     if arguments.command == "system-integration":
         if arguments.integration_command == "status":
@@ -445,6 +624,23 @@ def _registration_choice(value: str | None) -> bool | None:
     if value is None:
         return None
     return value == "register"
+
+
+def _read_palette_library(
+    path: Path | None,
+) -> tuple[tuple[Path, str], ...]:
+    if path is None:
+        return ()
+    try:
+        raw_rules = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw_rules, list):
+            raise ValueError("Palette library JSON must contain a list.")
+        return tuple(
+            (Path(item["path"]), str(item.get("asset_pattern", "")))
+            for item in raw_rules
+        )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise ApplicationApiError("invalid_palette_library", str(exc)) from exc
 
 
 def _container_registration_choices(

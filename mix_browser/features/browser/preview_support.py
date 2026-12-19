@@ -2,11 +2,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QT_TRANSLATE_NOOP, Qt
 from PySide6.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QFrame,
-    QGroupBox,
     QLabel,
     QScrollArea,
     QSizePolicy,
@@ -14,6 +11,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+)
 from mix_browser.features.browser.file_type_support import (
     MAX_DAT_PREVIEW_BYTES,
     MAX_IMAGE_PREVIEW_BYTES,
@@ -22,6 +22,9 @@ from mix_browser.features.browser.file_type_support import (
     MAX_TEXT_PREVIEW_BYTES,
     PREVIEW_FORMAT_GROUPS,
 )
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
+from mix_browser.shared.section_group import create_section_group
+from mix_browser.shared.window_chrome import ApplicationDialog as QDialog
 
 
 def _mib_text(size_bytes: int) -> str:
@@ -49,8 +52,11 @@ class PreviewSupportDialog(QDialog):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
 
-        formats_group = QGroupBox(self.tr("Supported formats"), content)
+        formats_group, formats_heading = create_section_group(
+            self.tr("Supported formats"), content
+        )
         formats_layout = QFormLayout(formats_group)
+        formats_layout.addRow(formats_heading)
         formats_layout.setFieldGrowthPolicy(
             QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
         )
@@ -62,8 +68,11 @@ class PreviewSupportDialog(QDialog):
             self._add_format_row(formats_layout, label, ", ".join(suffixes))
         content_layout.addWidget(formats_group)
 
-        details_group = QGroupBox(self.tr("Details"), content)
+        details_group, details_heading = create_section_group(
+            self.tr("Details"), content
+        )
         details_layout = QVBoxLayout(details_group)
+        details_layout.addWidget(details_heading)
         detail_messages = (
             (
                 QT_TRANSLATE_NOOP(
@@ -89,7 +98,7 @@ class PreviewSupportDialog(QDialog):
             (
                 QT_TRANSLATE_NOOP(
                     "PreviewSupportDialog",
-                    "SHP and PCX previews are limited to {0:,} decoded pixels. SHP, PCX, and VXL entries larger than {1} cannot be previewed.",
+                    "SHP, PCX, and common image previews are limited to {0:,} decoded pixels. SHP, PCX, common image, and VXL entries larger than {1} cannot be previewed.",
                 ),
                 (
                     MAX_IMAGE_PREVIEW_PIXELS,
@@ -127,6 +136,20 @@ class PreviewSupportDialog(QDialog):
                 ),
                 (),
             ),
+            (
+                QT_TRANSLATE_NOOP(
+                    "PreviewSupportDialog",
+                    "Supported common images are detected by content, so an image can still be previewed when its file extension is misleading.",
+                ),
+                (),
+            ),
+            (
+                QT_TRANSLATE_NOOP(
+                    "PreviewSupportDialog",
+                    "Files and archive entries that are not supported by the built-in preview can still be opened with the system default application.",
+                ),
+                (),
+            ),
         )
         for source, arguments in detail_messages:
             text = self.tr(source).format(*arguments) if arguments else self.tr(source)
@@ -140,6 +163,7 @@ class PreviewSupportDialog(QDialog):
         content_layout.addWidget(details_group)
         content_layout.addStretch(1)
         scroll.setWidget(content)
+        install_shape_aware_scrollbars(scroll)
         layout.addWidget(scroll, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)

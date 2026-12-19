@@ -7,7 +7,7 @@ from PySide6.QtCore import QT_TRANSLATE_NOOP, QAbstractTableModel, QModelIndex, 
 from mix_browser.features.archive.domain import MixEntry
 from mix_browser.features.browser.formatting import format_byte_size
 from mix_browser.features.browser.file_type_support import browser_entry_type_display
-from mix_browser.features.browser.system_icons import system_icon_for_object
+from mix_browser.features.browser.system_icons import browser_entry_icon
 from mix_browser.shared.table_sorting import (
     reorder_model_rows_preserving_indexes,
     stable_multi_sort,
@@ -15,9 +15,11 @@ from mix_browser.shared.table_sorting import (
 
 
 class MixEntryTableModel(QAbstractTableModel):
-    HEADERS = tuple(
-        QT_TRANSLATE_NOOP("MixEntryTableModel", label)
-        for label in ("Name", "Type", "Size", "ID")
+    HEADERS = (
+        QT_TRANSLATE_NOOP("MixEntryTableModel", "Name"),
+        QT_TRANSLATE_NOOP("MixEntryTableModel", "Type"),
+        QT_TRANSLATE_NOOP("MixEntryTableModel", "Size"),
+        QT_TRANSLATE_NOOP("MixEntryTableModel", "ID"),
     )
 
     def __init__(self, entries: tuple[MixEntry, ...], parent=None) -> None:
@@ -74,7 +76,11 @@ class MixEntryTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and column in (2, 3):
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
-            return system_icon_for_object(is_directory=False)
+            return browser_entry_icon(
+                is_directory=False,
+                name=entry.name or "",
+                file_type=entry.file_type or "",
+            )
         if role == Qt.ItemDataRole.UserRole:
             if column == 0:
                 return (entry.name or f"{entry.file_id:08x}").casefold()

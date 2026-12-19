@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from mix_browser.features.browser.temporary_files import TemporaryFileCleanupResult
+from mix_browser.shared.button_style import ApplicationPushButton as QPushButton
+from mix_browser.shared.section_group import create_section_group
 
 
 # @arch mix-browser.temporary-files-preferences component | en: Shows the runtime temporary-file count and exposes cleanup and folder actions | zh: 显示运行期临时文件数量并提供清理和打开目录操作
@@ -16,8 +18,11 @@ class TemporaryFilesSettingsPage(QWidget):
         super().__init__(parent)
         self._file_count: int | None = None
 
-        group = QGroupBox(self.tr("Application Temporary Files"), self)
+        group, heading = create_section_group(
+            self.tr("Application Temporary Files"), self
+        )
         layout = QVBoxLayout(group)
+        layout.addWidget(heading)
         self.status_label = QLabel(self.tr("Counting temporary files..."), group)
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)

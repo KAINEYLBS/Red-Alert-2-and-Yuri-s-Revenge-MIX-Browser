@@ -12,7 +12,8 @@ binaries = [
         and Path(source).parent.name.casefold() == "platforms"
     )
     or (
-        Path(source).name.casefold() == "qico.dll"
+        Path(source).name.casefold()
+        in {"qico.dll", "qjpeg.dll", "qtiff.dll", "qwebp.dll"}
         and Path(source).parent.name.casefold() == "imageformats"
     )
 ]

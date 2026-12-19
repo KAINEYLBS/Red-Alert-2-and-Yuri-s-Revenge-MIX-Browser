@@ -19,13 +19,13 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionHeader,
     QTableView,
-    QToolButton,
 )
 
 from mix_browser.shared.interaction_help import (
     InteractionHelpButton,
     InteractionHelpCatalog,
 )
+from mix_browser.shared.button_style import ApplicationToolButton as QToolButton
 
 
 Row = TypeVar("Row")

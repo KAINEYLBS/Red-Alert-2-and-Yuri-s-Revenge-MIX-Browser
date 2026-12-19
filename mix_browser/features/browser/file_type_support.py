@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
@@ -16,6 +17,19 @@ PCX_PREVIEW_SUFFIXES = frozenset(
         suffix
         for suffix, file_type in CONTENT_TYPE_SUFFIX_OVERRIDES.items()
         if file_type == "PCX"
+    }
+)
+IMAGE_PREVIEW_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".bmp",
+        ".jpg",
+        ".jpeg",
+        ".jfif",
+        ".webp",
+        ".gif",
+        ".tif",
+        ".tiff",
     }
 )
 
@@ -54,9 +68,17 @@ DIRECT_PREVIEW_SUFFIXES = frozenset(
         ".bink",
         ".dat",
     }
+    | IMAGE_PREVIEW_SUFFIXES
 )
 PREVIEWABLE_FILE_SUFFIXES = (
-    DOCUMENT_PREVIEW_SUFFIXES | DIRECT_PREVIEW_SUFFIXES | PCX_PREVIEW_SUFFIXES
+    DOCUMENT_PREVIEW_SUFFIXES
+    | DIRECT_PREVIEW_SUFFIXES
+    | PCX_PREVIEW_SUFFIXES
+    | MIX_CONTAINER_SUFFIXES
+)
+IMAGE_PREVIEW_TYPES = frozenset(
+    {suffix[1:].upper() for suffix in IMAGE_PREVIEW_SUFFIXES}
+    | {"JPG", "JPEG", "JFIF", "TIFF"}
 )
 DIRECT_PREVIEW_TYPES = frozenset(
     {
@@ -72,9 +94,10 @@ DIRECT_PREVIEW_TYPES = frozenset(
         "BINK",
         "DAT",
     }
+    | IMAGE_PREVIEW_TYPES
 )
 DOCUMENT_PREVIEW_TYPES = frozenset({"INI", "TXT"})
-PREVIEWABLE_FILE_TYPES = DIRECT_PREVIEW_TYPES | DOCUMENT_PREVIEW_TYPES
+PREVIEWABLE_FILE_TYPES = DIRECT_PREVIEW_TYPES | DOCUMENT_PREVIEW_TYPES | {"MIX"}
 VIDEO_PREVIEW_TYPES = frozenset({"BIK", "BK2", "BINK"})
 AUDIO_PREVIEW_TYPES = frozenset({"WAV"})
 MEDIA_PREVIEW_TYPES = VIDEO_PREVIEW_TYPES | AUDIO_PREVIEW_TYPES
@@ -122,6 +145,10 @@ PREVIEW_FORMAT_GROUPS = (
         tuple(sorted(PCX_PREVIEW_SUFFIXES)),
     ),
     (
+        QT_TRANSLATE_NOOP("PreviewSupportDialog", "Common images"),
+        tuple(sorted(IMAGE_PREVIEW_SUFFIXES)),
+    ),
+    (
         QT_TRANSLATE_NOOP("PreviewSupportDialog", "Palettes"),
         _preview_suffixes_for_types(frozenset({"PAL"})),
     ),
@@ -167,19 +194,17 @@ def recognized_browser_file_type(type_label: str, relative_path: str) -> str | N
     normalized_type = type_label.strip().upper()
     if normalized_type == "FOLDER":
         return "Folder"
+    if normalized_type == "MIX":
+        return "MIX"
+    if normalized_type in DIRECT_PREVIEW_TYPES:
+        return normalized_type
+    if normalized_type in DOCUMENT_PREVIEW_TYPES:
+        return normalized_type
     suffix = Path(relative_path).suffix.casefold()
     if suffix == ".mix":
         return "MIX"
     if suffix in SUPPORTED_BROWSER_SUFFIXES:
         return suffix[1:].upper()
-    if normalized_type == "MIX":
-        return "MIX"
-    if normalized_type == "HVA":
-        return "HVA"
-    if normalized_type in DIRECT_PREVIEW_TYPES:
-        return normalized_type
-    if normalized_type in DOCUMENT_PREVIEW_TYPES:
-        return normalized_type
     return None
 
 
@@ -189,6 +214,19 @@ def browser_type_filter_key(type_label: str, relative_path: str) -> str:
     if file_type in {"INI", "TXT"}:
         return "INI|TXT"
     return file_type or OTHER_FILE_TYPE_FILTER
+
+
+# @arch mix-browser.browser-type-filter-visible utility | en: Applies shared fixed, visible, and checked type filter rules | zh: 应用共用的固定类型、可见项与勾选状态筛选规则
+def browser_type_filter_is_visible(
+    type_filter: str,
+    visible_filters: Collection[str],
+    checked_filters: Collection[str],
+) -> bool:
+    if type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS:
+        return True
+    if type_filter not in visible_filters:
+        type_filter = OTHER_FILE_TYPE_FILTER
+    return type_filter in checked_filters
 
 
 # @arch mix-browser.browser-type-filter-label utility | en: Formats a shared browser type filter as a readable suffix label | zh: 将共用浏览类型筛选项格式化为可读的后缀标签
@@ -206,9 +244,11 @@ def browser_entry_type_display(type_label: str, relative_path: str) -> str:
     normalized_type = type_label.strip().upper()
     if suffix:
         extension_type = suffix[1:].upper()
-        content_type = CONTENT_TYPE_SUFFIX_OVERRIDES.get(suffix)
-        if content_type and normalized_type == content_type:
-            return f"{extension_type} ({content_type})"
+        if (
+            normalized_type in PREVIEWABLE_FILE_TYPES
+            and normalized_type != extension_type
+        ):
+            return f"{extension_type} ({normalized_type})"
         return extension_type
     return type_label or "Unknown"
 
@@ -228,8 +268,12 @@ def browser_file_type_label(type_label: str, relative_path: str) -> str:
 
     suffix = Path(relative_path).suffix.casefold()
     if suffix:
-        content_type = CONTENT_TYPE_SUFFIX_OVERRIDES.get(suffix)
-        if content_type and normalized_type.upper() == content_type:
+        extension_type = suffix[1:].upper()
+        content_type = normalized_type.upper()
+        if (
+            content_type in PREVIEWABLE_FILE_TYPES
+            and content_type != extension_type
+        ):
             return f"{suffix} ({content_type})"
         return suffix
 

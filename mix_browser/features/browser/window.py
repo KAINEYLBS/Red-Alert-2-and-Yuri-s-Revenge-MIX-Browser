@@ -8,15 +8,18 @@ import re
 import shutil
 import sys
 import tempfile
+from ctypes import wintypes
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Executor, Future
 from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Event
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from PySide6.QtCore import (
+    QCoreApplication,
     QEvent,
     QFileSystemWatcher,
     QItemSelectionModel,
@@ -29,6 +32,7 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     QUrl,
+    QT_TRANSLATE_NOOP,
     Signal,
     Slot,
 )
@@ -38,41 +42,48 @@ from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
     QGuiApplication,
+    QIcon,
     QKeySequence,
     QPalette,
+    QPainter,
+    QPixmap,
 )
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSlider,
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
+    QFormLayout,
     QGridLayout,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMenu,
-    QMessageBox,
-    QPushButton,
+    QMenuBar,
     QRadioButton,
     QScrollArea,
+    QScrollBar,
     QSizePolicy,
+    QStyle,
+    QStyleOptionToolButton,
+    QStylePainter,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabBar,
     QTabWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid as is_qobject_valid
 
 from mix_browser import __version__
 from mix_browser.app.api import MixBrowserApplication
@@ -115,8 +126,11 @@ from mix_browser.features.browser.about_dialog import AboutDialog
 from mix_browser.features.browser.version_updates_dialog import VersionUpdatesDialog
 from mix_browser.features.browser.api import MixBrowserFeatureApplication
 from mix_browser.features.browser.asset_preview import (
+    DEFAULT_SHP_SHADOW_COLOR,
     EntryPreviewResult,
+    GamePaletteCatalogCacheExpiredError,
     PaletteLibraryRule,
+    allow_game_palette_catalog_stale_read,
     game_palette_catalog_directory_key,
     game_palette_catalog_is_ready_or_loading,
     load_entry_palette_update,
@@ -125,6 +139,7 @@ from mix_browser.features.browser.asset_preview import (
     load_path_palette_update,
     load_path_preview,
     mark_game_palette_catalog_scheduled,
+    normalize_shp_shadow_color,
     refresh_game_palette_catalog,
 )
 from mix_browser.features.browser.formatting import format_byte_size
@@ -132,7 +147,26 @@ from mix_browser.features.browser.palette_naming_guide import (
     PaletteNamingGuideDialog,
 )
 from mix_browser.features.browser.preview_support import PreviewSupportDialog
+from mix_browser.features.browser.developer_tools import (
+    ArtArtReferenceDialog,
+    ArtArtReferenceScanResult,
+    DeveloperOptionsDialog,
+    scan_cached_art_art_references_and_assets,
+    search_art_asset_in_roots,
+)
 from mix_browser.features.browser.entry_table import EntryTable
+from mix_browser.features.browser.animation_timing import (
+    ANIMATION_LOOP_NONE,
+    DEFAULT_ANIMATION_CUSTOM_SPEED_FPS,
+    DEFAULT_ANIMATION_FIXED_INTERVAL_MS,
+    DEFAULT_ANIMATION_LOOP_ENABLED,
+    DEFAULT_ANIMATION_GAME_MODE,
+    DEFAULT_ANIMATION_PLAYBACK_MODE,
+    DEFAULT_ANIMATION_SPEED_LEVEL,
+    MAX_ANIMATION_FIXED_INTERVAL_MS,
+    normalize_animation_loop_mode,
+    normalize_animation_playback_preferences,
+)
 from mix_browser.features.browser.file_type_support import (
     CONFIGURABLE_BROWSER_TYPE_FILTERS,
     DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS,
@@ -148,6 +182,15 @@ from mix_browser.features.browser.recursive_search import (
     search_from_root,
 )
 from mix_browser.features.browser.search_dialog import SearchResultsDialog
+from mix_browser.features.browser.shp_frame_export import (
+    selected_shp_frame_numbers_for_result,
+)
+from mix_browser.features.browser.shp_frame_export_dialog import (
+    ShpFrameExportDialog,
+)
+from mix_browser.features.browser.shp_frame_export_preferences import (
+    SHP_FRAME_EXPORT_PREFERENCE_PREFIX,
+)
 from mix_browser.features.browser.temporary_files import (
     TemporaryFileCleanupResult,
     clean_temporary_files,
@@ -156,6 +199,7 @@ from mix_browser.features.browser.temporary_files import (
 from mix_browser.features.browser.temporary_files_preferences import (
     TemporaryFilesSettingsPage,
 )
+from mix_browser.features.logging.preferences import LoggingSettingsPage
 from mix_browser.features.system_integration.api import SystemIntegrationApplication
 from mix_browser.features.system_integration.settings import (
     SHOW_BASIC_OPERATION_DIALOG_ONLY_ON_ISSUES_KEY,
@@ -178,7 +222,7 @@ from mix_browser.features.browser.external_open import (
     prepare_search_hit_targets,
     reload_archive_indexes,
 )
-from mix_browser.features.browser.system_icons import system_icon_for_object
+from mix_browser.features.browser.system_icons import browser_entry_icon
 from mix_browser.features.browser.table_model import MixEntryTableModel
 from mix_browser.shared.task_progress_dialog import (
     ProgressMode,
@@ -186,28 +230,81 @@ from mix_browser.shared.task_progress_dialog import (
     TaskCancellationToken,
     TaskProgressDialog,
 )
+from mix_browser.shared.window_overlay import WindowDimOverlayLease
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+    ApplicationPushButton as QPushButton,
+    ApplicationToolButton as QToolButton,
+)
+from mix_browser.shared.connected_tabs import (
+    ConnectedTabDialogSizeHintMixin,
+    ConnectedTabHeightController,
+    ConnectedTabWidget,
+    DYNAMIC_TAB_DIALOG_MAXIMUM_HEIGHT,
+)
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
+from mix_browser.shared.application_logging import (
+    application_log_path,
+    load_application_logging_preferences,
+    set_application_logging_preferences,
+)
 from mix_browser.shared.application_errors import ApplicationApiError
 from mix_browser.shared.application_settings import (
+    PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY,
+    SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY,
+    SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY,
     application_directory,
-    create_application_settings,
     user_data_directory,
 )
+from mix_browser.shared.application_style import (
+    DEFAULT_WORKSPACE_PANEL_BACKGROUND_COLOR,
+)
+from mix_browser.shared.user_preferences import (
+    UserPreferenceDefinition,
+    UserPreferenceRegistry,
+    UserPreferenceSettings,
+)
 from mix_browser.shared.file_operations import replace_path_with_staged_sibling
+from mix_browser.shared.popup_controls import (
+    RoundedComboBox,
+    RoundedMenu,
+    forward_wheel_event_to_parent,
+)
 from mix_browser.shared.table_row_delegate import ApplicationTableRowDelegate
+from mix_browser.shared.checkable_selection import (
+    checkable_selection_interaction_group,
+    register_checkable_selection_interaction,
+)
 from mix_browser.shared.interaction_help import (
     InteractionHelpButton,
     InteractionHelpCatalog,
 )
+from mix_browser.shared.question_dialog import YesNoQuestionDialog
 from mix_browser.shared.mix_name_controls import add_mix_name_template_controls
+from mix_browser.shared.section_group import create_section_group
 from mix_browser.shared.versioning import format_display_version
 from mix_browser.shared.window_placement import center_window_on_available_screen
+from mix_browser.shared.window_chrome import (
+    ApplicationDialog as QDialog,
+    ApplicationColorDialog,
+    ApplicationMessageBox as QMessageBox,
+    FramelessTitleBar,
+    FramelessWindowResizeController,
+)
 
 if TYPE_CHECKING:
     from mix_browser.features.browser.entry_preview import EntryPreviewPane
     from mix_browser.features.browser.voxel_renderer import VoxelRendererResources
 
 
+_TAB_CLOSE_ICON_DIR = Path(__file__).resolve().parents[2] / "data" / "icons"
+_WINDOW_CONTROL_ICON_DIR = _TAB_CLOSE_ICON_DIR
+_DWM_WINDOW_CORNER_PREFERENCE = 33
+_DWM_CORNER_ROUND = 2
+_WINDOW_OVERLAY_CORNER_RADIUS = 9
+_BREADCRUMB_BAR_HEIGHT = 31
+_BREADCRUMB_SEGMENT_HEIGHT = 26
 # @arch mix-browser.entry-preview-factory utility | en: Creates the preview widget on the UI thread | zh: 在 UI 线程创建预览控件
 def _create_entry_preview(
     parent: QWidget,
@@ -215,6 +312,8 @@ def _create_entry_preview(
     interaction_help: InteractionHelpCatalog | None = None,
     palette_use_categories_enabled: bool = True,
     voxel_view_mode: str = "oblique",
+    progress_controller: TaskProgressController | None = None,
+    task_executor: Executor | None = None,
 ) -> EntryPreviewPane:
     from mix_browser.features.browser.entry_preview import EntryPreviewPane
 
@@ -224,7 +323,105 @@ def _create_entry_preview(
         interaction_help=interaction_help,
         palette_use_categories_enabled=palette_use_categories_enabled,
         voxel_view_mode=voxel_view_mode,
+        progress_controller=progress_controller,
+        task_executor=task_executor,
     )
+
+
+# @arch mix-browser.pane-status-regions component | en: Places each persistent status strip inside its table or preview pane | zh: 将持久状态栏放入各自的表格或预览 pane
+class _BrowserPaneStatusRegions:
+    def __init__(
+        self,
+        parent: QWidget,
+        entry_table: QWidget,
+        preview: QWidget,
+    ) -> None:
+        self.table_pane = QWidget(parent)
+        self.table_pane.setObjectName("BrowserTablePane")
+        table_layout = QVBoxLayout(self.table_pane)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        table_layout.setSpacing(0)
+        table_layout.addWidget(entry_table, 1)
+
+        self.item_count_label = QLabel(self.table_pane)
+        self.item_count_label.setAlignment(
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        )
+        self.table_status_bar = QWidget(self.table_pane)
+        self.table_status_bar.setObjectName("BrowserTableStatusBar")
+        self.table_status_bar.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground,
+            True,
+        )
+        table_status_layout = QHBoxLayout(self.table_status_bar)
+        table_status_layout.setContentsMargins(0, 0, 0, 0)
+        table_status_layout.addWidget(self.item_count_label, 1)
+        table_layout.addWidget(self.table_status_bar)
+
+        self.preview_pane = QWidget(parent)
+        self.preview_pane.setObjectName("BrowserPreviewPane")
+        preview_layout = QVBoxLayout(self.preview_pane)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(0)
+        preview_layout.addWidget(preview, 1)
+
+        self.preview_status_bar = QWidget(self.preview_pane)
+        self.preview_status_bar.setObjectName("BrowserPreviewStatusBar")
+        self.preview_status_bar.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground,
+            True,
+        )
+        preview_status_layout = QHBoxLayout(self.preview_status_bar)
+        preview_status_layout.setContentsMargins(0, 0, 4, 0)
+        preview_status_layout.setSpacing(6)
+
+        self.preview_status_label = QLabel(
+            parent.tr("Select an entry"),
+            self.preview_status_bar,
+        )
+        self.preview_status_label.setAlignment(
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        )
+        self.preview_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        preview_status_layout.addWidget(self.preview_status_label, 1)
+
+        self.encoding_label = QLabel(
+            parent.tr("Encoding"),
+            self.preview_status_bar,
+        )
+        preview_status_layout.addWidget(self.encoding_label)
+        self.encoding_combo = RoundedComboBox(self.preview_status_bar)
+        for label, encoding in (
+            ("ANSI", "ansi"),
+            ("UTF-8", "utf-8"),
+            ("UTF-16 LE", "utf-16-le"),
+            ("UTF-16 BE", "utf-16-be"),
+            ("Windows-1252", "cp1252"),
+            ("GBK", "gbk"),
+            ("Shift-JIS", "cp932"),
+            ("ISO-8859-1", "latin-1"),
+        ):
+            self.encoding_combo.addItem(label, encoding)
+        self.encoding_combo.setCurrentIndex(0)
+        self.encoding_label.hide()
+        self.encoding_combo.hide()
+        preview_status_layout.addWidget(self.encoding_combo)
+        preview_layout.addWidget(self.preview_status_bar)
+
+        status_height = max(
+            self.item_count_label.sizeHint().height(),
+            self.preview_status_label.sizeHint().height(),
+            self.encoding_combo.sizeHint().height(),
+        )
+        self.table_status_bar.setFixedHeight(status_height)
+        self.preview_status_bar.setFixedHeight(status_height)
+
+    def set_visible(self, visible: bool) -> None:
+        self.table_status_bar.setVisible(visible)
+        self.preview_status_bar.setVisible(visible)
 
 
 def _remove_stale_clipboard_exports(
@@ -235,6 +432,64 @@ def _remove_stale_clipboard_exports(
         if cancellation.is_set():
             return
         shutil.rmtree(root, ignore_errors=True)
+
+
+class _BrowserBreadcrumbBar(QWidget):  # @arch mix-browser.browser-tab-boundary component | en: Draws the tab separator with a gap beneath the active tab | zh: 绘制标签分隔线，并在激活标签下方留出连接间隙
+
+    def __init__(self, tabs: QTabWidget | None, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._tabs = tabs
+        if tabs is not None:
+            tabs.currentChanged.connect(self._refresh_boundary)
+            tabs.tabBar().tabMoved.connect(self._refresh_boundary)
+
+    def _refresh_boundary(self, *_args: object) -> None:
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.width() <= 0 or self.height() <= 0:
+            return
+
+        painter = QPainter(self)
+        painter.setPen(QColor("#d7dfe6"))
+
+        gap_left: int | None = None
+        gap_right: int | None = None
+        raw_gap_left: int | None = None
+        raw_gap_right: int | None = None
+        if self._tabs is not None and self._tabs.currentIndex() >= 0:
+            tab_bar = self._tabs.tabBar()
+            tab_rect = tab_bar.tabRect(self._tabs.currentIndex())
+            tab_left = tab_bar.mapToGlobal(
+                QPoint(tab_rect.left(), tab_rect.top())
+            ).x()
+            boundary_left = self.mapToGlobal(QPoint(0, 0)).x()
+            raw_gap_left = tab_left - boundary_left
+            raw_gap_right = raw_gap_left + tab_rect.width()
+            gap_left = max(0, min(self.width(), raw_gap_left))
+            gap_right = max(
+                gap_left,
+                min(self.width(), raw_gap_right),
+            )
+
+        if gap_left is None or gap_right is None:
+            painter.drawLine(0, 0, self.width() - 1, 0)
+        else:
+            if gap_left > 0:
+                painter.drawLine(0, 0, gap_left, 0)
+            elif raw_gap_left == 0:
+                painter.drawPoint(0, 0)
+            if gap_right < self.width():
+                painter.drawLine(gap_right - 1, 0, self.width() - 1, 0)
+            elif raw_gap_right == self.width():
+                painter.drawPoint(self.width() - 1, 0)
+        painter.drawLine(
+            0,
+            self.height() - 1,
+            self.width() - 1,
+            self.height() - 1,
+        )
 
 
 class MixArchivePage(QWidget):
@@ -259,6 +514,8 @@ class MixArchivePage(QWidget):
         interaction_help: InteractionHelpCatalog | None = None,
         palette_use_categories_enabled: bool = True,
         voxel_view_mode: str = "oblique",
+        progress_controller: TaskProgressController | None = None,
+        task_executor: Executor | None = None,
     ) -> None:
         super().__init__(parent)
         self.archive = archive
@@ -298,12 +555,19 @@ class MixArchivePage(QWidget):
                 interaction_help,
                 palette_use_categories_enabled,
                 voxel_view_mode,
+                progress_controller,
+                task_executor,
             )
+        )
+        self.status_regions = _BrowserPaneStatusRegions(
+            self,
+            self.entry_table,
+            self.preview,
         )
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.content_splitter.setChildrenCollapsible(False)
-        self.content_splitter.addWidget(self.entry_table)
-        self.content_splitter.addWidget(self.preview)
+        self.content_splitter.addWidget(self.status_regions.table_pane)
+        self.content_splitter.addWidget(self.status_regions.preview_pane)
         if preview is not None:
             # Create VLC's native child only after the preview has its final parent.
             self.preview.prepare_video_surface()
@@ -314,10 +578,12 @@ class MixArchivePage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.breadcrumb_bar = QWidget(self)
+        tabs = parent if isinstance(parent, QTabWidget) else None
+        self.breadcrumb_bar = _BrowserBreadcrumbBar(tabs, self)
+        self.breadcrumb_bar.setFixedHeight(_BREADCRUMB_BAR_HEIGHT)
         breadcrumb_layout = QHBoxLayout(self.breadcrumb_bar)
         self._breadcrumb_layout = breadcrumb_layout
-        breadcrumb_layout.setContentsMargins(8, 4, 8, 4)
+        breadcrumb_layout.setContentsMargins(8, 0, 8, 0)
         breadcrumb_layout.setSpacing(4)
         self._rebuild_breadcrumbs()
         layout.addWidget(self.breadcrumb_bar)
@@ -349,6 +615,7 @@ class MixArchivePage(QWidget):
             button.setObjectName("BreadcrumbButton")
             button.setText(ancestor_title)
             button.setAutoRaise(True)
+            button.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             button.clicked.connect(
                 lambda _checked=False, key=ancestor_key: self.navigate_requested.emit(key)
@@ -357,12 +624,19 @@ class MixArchivePage(QWidget):
             self._breadcrumb_layout.addWidget(button)
             separator = QLabel(self.tr(">"), self.breadcrumb_bar)
             separator.setObjectName("BreadcrumbSeparator")
+            separator.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
             self._breadcrumb_layout.addWidget(separator)
-        current = QLabel(self.display_title, self.breadcrumb_bar)
-        current.setObjectName("CurrentBreadcrumb")
+        current = QToolButton(self.breadcrumb_bar)
+        current.setObjectName("BreadcrumbButton")
+        current.setProperty("breadcrumbCurrent", True)
+        current.setText(self.display_title)
+        current.setAutoRaise(True)
+        current.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
+        current.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        current.setEnabled(False)
         self._breadcrumb_layout.addWidget(current)
         self._breadcrumb_layout.addStretch(1)
-        self.breadcrumb_bar.setVisible(bool(self.ancestors))
+        self.breadcrumb_bar.setVisible(True)
 
     def _on_current_entry_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         model = self.entry_table.source_model
@@ -377,6 +651,10 @@ class MixArchivePage(QWidget):
     @property
     def preview_entry(self) -> MixEntry | None:
         return self._preview_entry
+
+    @property
+    def preview_result(self) -> EntryPreviewResult | None:
+        return self._preview_result
 
     def current_entry(self) -> MixEntry | None:
         current = self.table.currentIndex()
@@ -402,20 +680,27 @@ class MixArchivePage(QWidget):
         document = result.document
         self._preview_encoding = document.detected_encoding if document is not None else "ansi"
         self._preview_pending = False
+        entry = self._preview_entry
+        if isinstance(entry, MixEntry):
+            self.preview.set_preview_object_name(
+                entry.name or f"{entry.file_id:08X}.shp"
+            )
         decoded = self.preview.show_result(result, self._preview_encoding)
         self._preview_line_endings = decoded.line_endings if decoded is not None else "Unknown"
         self.preview_state_changed.emit()
 
     def update_preview_palette_result(
         self,
-        request_id: int,
+        expected_result: EntryPreviewResult,
         result: EntryPreviewResult,
-    ) -> None:
-        if request_id != self._preview_request_id:
-            return
+    ) -> bool:
+        if self._preview_result is not expected_result:
+            return False
+        if not self.preview.update_palette_sources(result):
+            return False
         self._preview_result = result
-        self.preview.update_palette_sources(result)
         self.preview_state_changed.emit()
+        return True
 
     def clear_preview(self) -> None:
         self._preview_request_id = None
@@ -424,6 +709,7 @@ class MixArchivePage(QWidget):
         self._preview_encoding = "ansi"
         self._preview_line_endings = "Unknown"
         self._preview_pending = False
+        self.preview.set_preview_object_name("")
         self.preview.show_empty()
         self.preview_state_changed.emit()
 
@@ -504,6 +790,8 @@ class DirectoryBrowserPage(QWidget):
         interaction_help: InteractionHelpCatalog | None = None,
         palette_use_categories_enabled: bool = True,
         voxel_view_mode: str = "oblique",
+        progress_controller: TaskProgressController | None = None,
+        task_executor: Executor | None = None,
     ) -> None:
         super().__init__(parent)
         self.directory = directory
@@ -545,12 +833,19 @@ class DirectoryBrowserPage(QWidget):
                 interaction_help,
                 palette_use_categories_enabled,
                 voxel_view_mode,
+                progress_controller,
+                task_executor,
             )
+        )
+        self.status_regions = _BrowserPaneStatusRegions(
+            self,
+            self.entry_table,
+            self.preview,
         )
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.content_splitter.setChildrenCollapsible(False)
-        self.content_splitter.addWidget(self.entry_table)
-        self.content_splitter.addWidget(self.preview)
+        self.content_splitter.addWidget(self.status_regions.table_pane)
+        self.content_splitter.addWidget(self.status_regions.preview_pane)
         if preview is not None:
             # Create VLC's native child only after the preview has its final parent.
             self.preview.prepare_video_surface()
@@ -561,10 +856,12 @@ class DirectoryBrowserPage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.breadcrumb_bar = QWidget(self)
+        tabs = parent if isinstance(parent, QTabWidget) else None
+        self.breadcrumb_bar = _BrowserBreadcrumbBar(tabs, self)
+        self.breadcrumb_bar.setFixedHeight(_BREADCRUMB_BAR_HEIGHT)
         breadcrumb_layout = QHBoxLayout(self.breadcrumb_bar)
         self._breadcrumb_layout = breadcrumb_layout
-        breadcrumb_layout.setContentsMargins(8, 4, 8, 4)
+        breadcrumb_layout.setContentsMargins(8, 0, 8, 0)
         breadcrumb_layout.setSpacing(4)
         self._rebuild_breadcrumbs()
         layout.addWidget(self.breadcrumb_bar)
@@ -591,18 +888,28 @@ class DirectoryBrowserPage(QWidget):
             button.setObjectName("BreadcrumbButton")
             button.setText(ancestor_title)
             button.setAutoRaise(True)
+            button.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             button.clicked.connect(
                 lambda _checked=False, key=ancestor_key: self.navigate_requested.emit(key)
             )
             self._ancestor_buttons[ancestor_key] = button
             self._breadcrumb_layout.addWidget(button)
-            self._breadcrumb_layout.addWidget(QLabel(self.tr(">"), self.breadcrumb_bar))
-        current = QLabel(self.display_title, self.breadcrumb_bar)
-        current.setObjectName("CurrentBreadcrumb")
+            separator = QLabel(self.tr(">"), self.breadcrumb_bar)
+            separator.setObjectName("BreadcrumbSeparator")
+            separator.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
+            self._breadcrumb_layout.addWidget(separator)
+        current = QToolButton(self.breadcrumb_bar)
+        current.setObjectName("BreadcrumbButton")
+        current.setProperty("breadcrumbCurrent", True)
+        current.setText(self.display_title)
+        current.setAutoRaise(True)
+        current.setFixedHeight(_BREADCRUMB_SEGMENT_HEIGHT)
+        current.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        current.setEnabled(False)
         self._breadcrumb_layout.addWidget(current)
         self._breadcrumb_layout.addStretch(1)
-        self.breadcrumb_bar.setVisible(bool(self.ancestors))
+        self.breadcrumb_bar.setVisible(True)
 
     def show_directory_result(self, entries: tuple[DirectoryEntry, ...], error: str = "") -> None:
         self._directory_loading = False
@@ -625,6 +932,10 @@ class DirectoryBrowserPage(QWidget):
     @property
     def preview_entry(self) -> DirectoryEntry | None:
         return self._preview_entry
+
+    @property
+    def preview_result(self) -> EntryPreviewResult | None:
+        return self._preview_result
 
     def current_entry(self) -> DirectoryEntry | None:
         current = self.table.currentIndex()
@@ -650,20 +961,25 @@ class DirectoryBrowserPage(QWidget):
         document = result.document
         self._preview_encoding = document.detected_encoding if document is not None else "ansi"
         self._preview_pending = False
+        entry = self._preview_entry
+        if isinstance(entry, DirectoryEntry):
+            self.preview.set_preview_object_name(entry.path.name)
         decoded = self.preview.show_result(result, self._preview_encoding)
         self._preview_line_endings = decoded.line_endings if decoded is not None else "Unknown"
         self.preview_state_changed.emit()
 
     def update_preview_palette_result(
         self,
-        request_id: int,
+        expected_result: EntryPreviewResult,
         result: EntryPreviewResult,
-    ) -> None:
-        if request_id != self._preview_request_id:
-            return
+    ) -> bool:
+        if self._preview_result is not expected_result:
+            return False
+        if not self.preview.update_palette_sources(result):
+            return False
         self._preview_result = result
-        self.preview.update_palette_sources(result)
         self.preview_state_changed.emit()
+        return True
 
     def clear_preview(self) -> None:
         self._preview_request_id = None
@@ -672,6 +988,7 @@ class DirectoryBrowserPage(QWidget):
         self._preview_encoding = "ansi"
         self._preview_line_endings = "Unknown"
         self._preview_pending = False
+        self.preview.set_preview_object_name("")
         self.preview.show_empty()
         self.preview_state_changed.emit()
 
@@ -730,6 +1047,7 @@ class _ArchiveOpenSignals(QObject):
 class _EntryPreviewSignals(QObject):
     completed = Signal(int, object, str)
     palette_completed = Signal(int, object, str)
+    game_config_completed = Signal(object, object, object, str, str, int)
 
 
 class _DirectorySignals(QObject):
@@ -740,13 +1058,25 @@ class _SearchSignals(QObject):
     completed = Signal(object, object, object, str)
 
 
+class _DeveloperToolsSignals(QObject):
+    art_references_completed = Signal(object, object, str)
+    asset_navigation_completed = Signal(object, object, str)
+
+
+@dataclass
+class _SearchResultStream:
+    hits: SimpleQueue
+    timer: QTimer
+
+
 class _SearchDragSignals(QObject):
     completed = Signal(object, object, object, str)
 
 
 class _PaletteCatalogSignals(QObject):
-    scan_started = Signal(object)
     snapshot_completed = Signal(object, object, str)
+    snapshot_cache_check_completed = Signal(object)
+    snapshot_loading_started = Signal(object)
     completed = Signal(object, object, object, object, str)
 
 
@@ -1168,13 +1498,40 @@ class DropActionDialog(QDialog):
 # @arch mix-browser.name-validation-indicator component | en: Shows whether a proposed name is valid, available, or conflicting | zh: 显示名称有效性、可用性或冲突状态
 class NameValidationIndicator(QLabel):
     _STATE_PRESENTATION = {
-        "empty": ("Enter a name", "#8c959f"),
-        "invalid": ("Invalid name", "#cf222e"),
-        "invalid_path": ("Invalid save path", "#cf222e"),
-        "same": ("Choose a different save path", "#cf222e"),
-        "conflict": ("Name conflicts with an existing item", "#b45309"),
-        "valid": ("Valid name", "#1a7f37"),
-        "available": ("Name available", "#1a7f37"),
+        "empty": (
+            QT_TRANSLATE_NOOP("NameValidationIndicator", "Enter a name"),
+            "#8c959f",
+        ),
+        "invalid": (
+            QT_TRANSLATE_NOOP("NameValidationIndicator", "Invalid name"),
+            "#cf222e",
+        ),
+        "invalid_path": (
+            QT_TRANSLATE_NOOP("NameValidationIndicator", "Invalid save path"),
+            "#cf222e",
+        ),
+        "same": (
+            QT_TRANSLATE_NOOP(
+                "NameValidationIndicator",
+                "Choose a different save path",
+            ),
+            "#cf222e",
+        ),
+        "conflict": (
+            QT_TRANSLATE_NOOP(
+                "NameValidationIndicator",
+                "Name conflicts with an existing item",
+            ),
+            "#b45309",
+        ),
+        "valid": (
+            QT_TRANSLATE_NOOP("NameValidationIndicator", "Valid name"),
+            "#1a7f37",
+        ),
+        "available": (
+            QT_TRANSLATE_NOOP("NameValidationIndicator", "Name available"),
+            "#1a7f37",
+        ),
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1596,7 +1953,10 @@ class GameSelectionDialog(QDialog):
             MIX_NAME_GAME_GROUPS,
             start=1,
         ):
-            radio = QRadioButton(self.tr(game_label), self)
+            radio = QRadioButton(
+                QCoreApplication.translate("MixNameGameLabel", game_label),
+                self,
+            )
             self._game_group.addButton(radio, row)
             radio.setChecked(game_key == selected_game)
             grid.addWidget(radio, row, 0)
@@ -1630,10 +1990,10 @@ class GameSelectionDialog(QDialog):
             parent=self,
         )
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
-            self.tr("OK / 确定")
+            self.tr("OK")
         )
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(
-            self.tr("Cancel / 取消")
+            self.tr("Cancel")
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -1662,16 +2022,18 @@ class GameSelectionDialog(QDialog):
         community_database_downloaded: bool,
     ) -> str:
         if game in XCC_NAME_GAME_KEYS:
-            xcc_status = self.tr(
-                "XCC list: enabled" if xcc_names_enabled else "XCC list: disabled"
+            xcc_status = (
+                self.tr("XCC list: enabled")
+                if xcc_names_enabled
+                else self.tr("XCC list: disabled")
             )
         else:
             xcc_status = self.tr("XCC list: unavailable")
         if community_database_downloaded:
-            community_status = self.tr(
-                "CnCNet database: enabled"
+            community_status = (
+                self.tr("CnCNet database: enabled")
                 if community_names_enabled
-                else "CnCNet database: downloaded, disabled"
+                else self.tr("CnCNet database: downloaded, disabled")
             )
         else:
             community_status = self.tr("CnCNet database: not downloaded")
@@ -1727,8 +2089,11 @@ class MixNameSourcesPage(QWidget):
         )
         self.set_community_database_downloaded(community_downloaded)
 
-        source_group = QGroupBox(self.tr("Name database sources"), self)
+        source_group, source_heading = create_section_group(
+            self.tr("Name database sources"), self
+        )
         source_layout = QVBoxLayout(source_group)
+        source_layout.addWidget(source_heading)
         selection_note = QLabel(
             self.tr(
                 "The selected game determines which XCC and CnCNet name lists are used."
@@ -1777,8 +2142,11 @@ class MixNameSourcesPage(QWidget):
         community_details_row.addWidget(community_link)
         source_layout.addLayout(community_details_row)
 
-        local_group = QGroupBox(self.tr("Local sources"), self)
+        local_group, local_heading = create_section_group(
+            self.tr("Local sources"), self
+        )
         local_layout = QVBoxLayout(local_group)
+        local_layout.addWidget(local_heading)
         local_sources = QLabel(
             self.tr("The opened MIX's embedded local database is always included."),
             self,
@@ -1795,7 +2163,7 @@ class MixNameSourcesPage(QWidget):
 
     def _coverage_text(self, source_key: str) -> str:
         game_labels = ", ".join(
-            self.tr(label)
+            QCoreApplication.translate("MixNameGameLabel", label)
             for game_key, label, _database_group in MIX_NAME_GAME_GROUPS
             if game_key in NAME_SOURCE_GAME_KEYS[source_key]
         )
@@ -2065,8 +2433,9 @@ class PaletteSourcesPage(QWidget):
         directory: str,
         theater: str = "auto",
         palette_library: tuple[PaletteLibraryRule, ...] = (),
-        palette_use_categories_enabled: bool = True,
         parent: QWidget | None = None,
+        *,
+        interaction_help: InteractionHelpCatalog | None = None,
     ) -> None:
         super().__init__(parent)
 
@@ -2080,7 +2449,7 @@ class PaletteSourcesPage(QWidget):
         row.addWidget(self.directory_edit, 1)
         row.addWidget(browse_button)
 
-        self.refresh_palette_button = QPushButton(self.tr("Refresh Palette Data"), self)
+        self.refresh_palette_button = QPushButton(self.tr("Rebuild Game Index"), self)
         self.refresh_palette_button.setEnabled(bool(directory.strip()))
         self.refresh_palette_button.clicked.connect(
             self.refresh_palette_requested.emit
@@ -2089,7 +2458,7 @@ class PaletteSourcesPage(QWidget):
             lambda value: self.refresh_palette_button.setEnabled(bool(value.strip()))
         )
 
-        self.theater_combo = QComboBox(self)
+        self.theater_combo = RoundedComboBox(self)
         for label, value in (
             (self.tr("Automatic (Temperate when unknown)"), "auto"),
             (self.tr("Temperate"), "tem"),
@@ -2149,16 +2518,22 @@ class PaletteSourcesPage(QWidget):
         palette_buttons.addWidget(open_palette_folder_button)
         palette_buttons.addStretch(1)
 
-        directory_group = QGroupBox(self.tr("RA2/YR game directory"), self)
+        directory_group, directory_heading = create_section_group(
+            self.tr("RA2/YR game directory"), self
+        )
         directory_layout = QVBoxLayout(directory_group)
+        directory_layout.addWidget(directory_heading)
         directory_layout.addLayout(row)
         refresh_row = QHBoxLayout()
         refresh_row.addStretch(1)
         refresh_row.addWidget(self.refresh_palette_button)
         directory_layout.addLayout(refresh_row)
 
-        theater_group = QGroupBox(self.tr("Map theater for previews"), self)
+        theater_group, theater_heading = create_section_group(
+            self.tr("Map theater for previews"), self
+        )
         theater_layout = QVBoxLayout(theater_group)
+        theater_layout.addWidget(theater_heading)
         theater_layout.addWidget(self.theater_combo)
         theater_description = QLabel(
             self.tr("Palettes and art rules are read from this folder and its nested MIX archives. "
@@ -2168,34 +2543,35 @@ class PaletteSourcesPage(QWidget):
         theater_description.setWordWrap(True)
         theater_description.setProperty("visualRole", "description")
         theater_layout.addWidget(theater_description)
-        self.palette_use_categories_checkbox = QCheckBox(
-            self.tr("Group palette candidates by use"),
-            theater_group,
+        library_group, library_heading = create_section_group(
+            self.tr("User palette library"), self
         )
-        self.palette_use_categories_checkbox.setChecked(
-            palette_use_categories_enabled
-        )
-        theater_layout.addWidget(self.palette_use_categories_checkbox)
-        palette_use_description = QLabel(
-            self.tr(
-                "Uses follow Art references and built-in palette rules. Multi-use palettes appear in each matching group."
-            ),
-            theater_group,
-        )
-        palette_use_description.setWordWrap(True)
-        palette_use_description.setProperty("visualRole", "description")
-        theater_layout.addWidget(palette_use_description)
-
-        library_group = QGroupBox(self.tr("User palette library"), self)
         library_layout = QVBoxLayout(library_group)
+        library_heading_row = QWidget(library_group)
+        library_heading_layout = QHBoxLayout(library_heading_row)
+        library_heading_layout.setContentsMargins(0, 0, 0, 0)
+        library_heading_layout.setSpacing(6)
+        library_heading_layout.addWidget(library_heading, 1)
+        if interaction_help is not None:
+            library_heading_layout.addWidget(
+                InteractionHelpButton(
+                    interaction_help,
+                    self.tr("User palette library help"),
+                    library_heading_row,
+                    entry_ids=("mix-browser.add-user-palette-by-drop",),
+                    size=22,
+                ),
+                0,
+                Qt.AlignmentFlag.AlignRight,
+            )
+        library_layout.addWidget(library_heading_row)
         library_description = QLabel(
             self.tr("Regex searches the asset filename including its extension, case-insensitively. "
             "For example: ^E1ICON\\.SHP$. Leave it blank for manual selection only. "
             "Matching rows run top to bottom. Added .pal files are copied into the program's user-palettes folder only when you confirm preferences. "
             "Same-name identical palettes reuse a copy; different contents get a hash suffix, and existing files are never overwritten. "
             "Remove can also delete imported copies after saving preferences if no rule still references them. "
-            "The palette files and their filename rules are stored together in user-palettes. Back up and restore that folder to keep the library on another installation. "
-            "Drop files into the table or use Add PAL to import them."),
+            "The palette files and their filename rules are stored together in user-palettes. Back up and restore that folder to keep the library on another installation."),
             library_group,
         )
         library_description.setWordWrap(True)
@@ -2508,8 +2884,309 @@ class PaletteSourcesPage(QWidget):
             self.directory_edit.setText(directory)
 
 
-# @arch mix-browser.preferences-dialog component | en: Groups playback, source, integration, and temporary-file preferences in one dialog | zh: 在同一弹窗中集中管理播放、来源、系统集成和临时文件首选项
-class PreferencesDialog(QDialog):
+# @arch mix-browser.generated-preference-page component | en: Builds editable preference controls directly from registered definitions | zh: 根据已登记定义自动构建首选项控件
+class _GeneratedPreferencePage(QWidget):
+    def __init__(
+        self,
+        definitions: tuple[UserPreferenceDefinition, ...],
+        values: dict[str, object],
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._definitions = definitions
+        self._controls: dict[str, QWidget] = {}
+        self._reset_buttons: dict[str, QPushButton] = {}
+        self._reset_definitions: dict[str, list[UserPreferenceDefinition]] = {}
+        for definition in definitions:
+            if definition.reset_group is not None:
+                self._reset_definitions.setdefault(
+                    definition.reset_group,
+                    [],
+                ).append(definition)
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+
+        groups: dict[str, tuple[QWidget, QVBoxLayout]] = {}
+        for definition in definitions:
+            section = groups.get(definition.group)
+            if section is None:
+                group, heading = create_section_group(
+                    QCoreApplication.translate(
+                        "PreferencesDialog",
+                        definition.group,
+                    ),
+                    self,
+                )
+                group_layout = QVBoxLayout(group)
+                heading_row = QWidget(group)
+                heading_layout = QHBoxLayout(heading_row)
+                heading_layout.setContentsMargins(0, 0, 0, 0)
+                heading_layout.addWidget(heading, 1)
+                if definition.reset_group is not None:
+                    reset_group = definition.reset_group
+                    reset_button = QPushButton(
+                        QCoreApplication.translate("PreferencesDialog", "Reset"),
+                        heading_row,
+                    )
+                    reset_button.clicked.connect(
+                        lambda _checked=False, key=reset_group: self._reset_group(key)
+                    )
+                    self._reset_buttons[reset_group] = reset_button
+                    heading_layout.addWidget(reset_button)
+                group_layout.addWidget(heading_row)
+                page_layout.addWidget(group)
+                section = (group, group_layout)
+                groups[definition.group] = section
+            group, group_layout = section
+            value = values.get(definition.key, definition.default)
+            self._add_editor(group, group_layout, definition, value)
+        page_layout.addStretch(1)
+
+    def _add_editor(
+        self,
+        parent: QWidget,
+        layout: QVBoxLayout,
+        definition: UserPreferenceDefinition,
+        value: object,
+    ) -> None:
+        label = QCoreApplication.translate(
+            "PreferencesDialog",
+            definition.label,
+        )
+        control: QWidget
+        label_widget: QLabel | None = None
+        if definition.editor == "boolean":
+            checkbox = QCheckBox(label, parent)
+            checkbox.setChecked(bool(value))
+            control = checkbox
+            layout.addWidget(control)
+            if definition.description:
+                description = QLabel(
+                    QCoreApplication.translate(
+                        "PreferencesDialog",
+                        definition.description,
+                    ),
+                    parent,
+                )
+                description.setWordWrap(True)
+                description.setProperty("visualRole", "description")
+                layout.addWidget(description)
+        elif definition.editor == "choice":
+            row = QHBoxLayout()
+            label_widget = QLabel(label, parent)
+            row.addWidget(label_widget)
+            combo = RoundedComboBox(parent)
+            for choice in definition.choices:
+                combo.addItem(
+                    QCoreApplication.translate("PreferencesDialog", choice.label),
+                    choice.value,
+                )
+            index = combo.findData(value)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            row.addWidget(combo, 1)
+            layout.addLayout(row)
+            control = combo
+        elif definition.editor == "integer":
+            row = QHBoxLayout()
+            label_widget = QLabel(label, parent)
+            row.addWidget(label_widget)
+            spin = QSpinBox(parent)
+            spin.setRange(
+                definition.minimum if definition.minimum is not None else 0,
+                definition.maximum if definition.maximum is not None else 100,
+            )
+            spin.setValue(int(value))
+            row.addWidget(spin, 1)
+            layout.addLayout(row)
+            control = spin
+        elif definition.editor == "color":
+            row = QHBoxLayout()
+            label_widget = QLabel(label, parent)
+            row.addWidget(label_widget)
+            color_button = QToolButton(parent)
+            color_button.setToolTip(
+                QCoreApplication.translate("PreferencesDialog", "Choose color")
+            )
+            color_button.setAccessibleName(label)
+            color_button.setProperty("preferenceValue", str(value))
+            self._refresh_color_button(color_button, str(value))
+            color_button.clicked.connect(
+                lambda _checked=False,
+                field=color_button,
+                title=label: self._choose_color(field, title)
+            )
+            row.addWidget(color_button)
+            row.addStretch(1)
+            layout.addLayout(row)
+            control = color_button
+        elif definition.editor in {"text", "directory"}:
+            row = QHBoxLayout()
+            label_widget = QLabel(label, parent)
+            row.addWidget(label_widget)
+            line_edit = QLineEdit(str(value), parent)
+            if definition.editor == "directory":
+                placeholder = QCoreApplication.translate(
+                    "PreferencesDialog",
+                    "Leave blank to use the application default output folder.",
+                )
+                line_edit.setPlaceholderText(placeholder)
+                line_edit.setToolTip(placeholder)
+            row.addWidget(line_edit, 1)
+            if definition.editor == "directory":
+                browse_button = QPushButton(
+                    QCoreApplication.translate("PreferencesDialog", "Browse..."),
+                    parent,
+                )
+                browse_button.clicked.connect(
+                    lambda _checked=False, field=line_edit, title=label: self._choose_directory(
+                        field,
+                        title,
+                    )
+                )
+                row.addWidget(browse_button)
+            layout.addLayout(row)
+            control = line_edit
+        else:
+            raise ValueError(
+                f"Preference {definition.key!r} has unsupported editor "
+                f"{definition.editor!r}."
+            )
+        help_text = definition.tooltip or definition.description
+        if help_text:
+            translated_help = QCoreApplication.translate(
+                "PreferencesDialog",
+                help_text,
+            )
+            control.setToolTip(translated_help)
+            if label_widget is not None:
+                label_widget.setToolTip(translated_help)
+        control.setProperty("userPreferenceKey", definition.key)
+        self._controls[definition.key] = control
+        self._connect_reset_state(definition, control)
+
+    def _choose_color(self, button: QToolButton, title: str) -> None:
+        current = QColor(str(button.property("preferenceValue")))
+        dialog = ApplicationColorDialog(current, self.window())
+        dialog.setWindowTitle(title)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        color = dialog.currentColor()
+        if not color.isValid():
+            return
+        value = color.name(QColor.NameFormat.HexRgb)
+        button.setProperty("preferenceValue", value)
+        self._refresh_color_button(button, value)
+        self._refresh_reset_button_for_key(str(button.property("userPreferenceKey")))
+
+    def _choose_directory(self, field: QLineEdit, title: str) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            title,
+            field.text().strip(),
+        )
+        if directory:
+            field.setText(directory)
+
+    @staticmethod
+    def _refresh_color_button(button: QToolButton, value: str) -> None:
+        color = QColor(value)
+        if not color.isValid():
+            color = QColor("#808080")
+        swatch = QPixmap(20, 20)
+        swatch.fill(color)
+        button.setIcon(QIcon(swatch))
+        button.setIconSize(QSize(20, 20))
+
+    def values(self) -> dict[str, object]:
+        values: dict[str, object] = {}
+        for definition in self._definitions:
+            values[definition.key] = self._control_value(definition)
+        return values
+
+    def _connect_reset_state(
+        self,
+        definition: UserPreferenceDefinition,
+        control: QWidget,
+    ) -> None:
+        reset_group = definition.reset_group
+        if reset_group is None:
+            return
+        refresh = lambda *_args, key=reset_group: self._refresh_reset_button(key)
+        if isinstance(control, QCheckBox):
+            control.toggled.connect(refresh)
+        elif isinstance(control, QComboBox):
+            control.currentIndexChanged.connect(refresh)
+        elif isinstance(control, QSpinBox):
+            control.valueChanged.connect(refresh)
+        elif isinstance(control, QLineEdit):
+            control.textChanged.connect(refresh)
+        self._refresh_reset_button(reset_group)
+
+    def _reset_group(self, reset_group: str) -> None:
+        for definition in self._reset_definitions.get(reset_group, ()):
+            self._set_control_value(definition, definition.default)
+        self._refresh_reset_button(reset_group)
+
+    def _refresh_reset_button_for_key(self, key: str) -> None:
+        definition = next(
+            (item for item in self._definitions if item.key == key),
+            None,
+        )
+        if definition is not None and definition.reset_group is not None:
+            self._refresh_reset_button(definition.reset_group)
+
+    def _refresh_reset_button(self, reset_group: str) -> None:
+        button = self._reset_buttons.get(reset_group)
+        if button is None:
+            return
+        button.setEnabled(
+            any(
+                self._control_value(definition) != definition.default
+                for definition in self._reset_definitions.get(reset_group, ())
+                if definition.key in self._controls
+            )
+        )
+
+    def _control_value(self, definition: UserPreferenceDefinition) -> object:
+        control = self._controls[definition.key]
+        if isinstance(control, QCheckBox):
+            return control.isChecked()
+        if isinstance(control, QComboBox):
+            return control.currentData()
+        if isinstance(control, QSpinBox):
+            return control.value()
+        if isinstance(control, QToolButton):
+            return str(control.property("preferenceValue"))
+        if isinstance(control, QLineEdit):
+            return control.text()
+        raise TypeError(f"Unsupported preference control for {definition.key!r}.")
+
+    def _set_control_value(
+        self,
+        definition: UserPreferenceDefinition,
+        value: object,
+    ) -> None:
+        control = self._controls[definition.key]
+        if isinstance(control, QCheckBox):
+            control.setChecked(bool(value))
+        elif isinstance(control, QComboBox):
+            control.setCurrentIndex(control.findData(value))
+        elif isinstance(control, QSpinBox):
+            control.setValue(int(value))
+        elif isinstance(control, QToolButton):
+            color = str(value)
+            control.setProperty("preferenceValue", color)
+            self._refresh_color_button(control, color)
+        elif isinstance(control, QLineEdit):
+            control.setText(str(value))
+
+    def control(self, key: str) -> QWidget | None:
+        return self._controls.get(key)
+
+
+# @arch mix-browser.preferences-dialog component | en: Groups application preferences in one dialog | zh: 在同一弹窗中集中管理应用首选项
+class PreferencesDialog(ConnectedTabDialogSizeHintMixin, QDialog):
     def __init__(
         self,
         auto_play_preferences: dict[str, bool],
@@ -2519,71 +3196,76 @@ class PreferencesDialog(QDialog):
         palette_directory: str,
         palette_theater: str,
         palette_library_rules: tuple[PaletteLibraryRule, ...],
-        palette_use_categories_enabled: bool,
         system_integration_state: dict[str, object],
+        logging_enabled: bool,
+        logging_categories: dict[str, bool],
         show_basic_operation_dialog_only_on_issues: bool,
         ui_language: str,
         parent: QWidget | None = None,
+        *,
+        interaction_help: InteractionHelpCatalog | None = None,
+        preference_registry: UserPreferenceRegistry,
+        preference_values: dict[str, object] | None = None,
+        developer_mode: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(self.tr("Preferences / 首选项"))
-        self.setMinimumSize(760, 520)
+        self.setMinimumWidth(760)
         self.resize(900, 640)
 
-        self.tabs = QTabWidget(self)
-        general_page = QWidget(self.tabs)
-        general_layout = QVBoxLayout(general_page)
-        language_group = QGroupBox(
-            self.tr("Interface language / 界面语言"), general_page
+        self.tabs = ConnectedTabWidget(self)
+        self.preference_registry = preference_registry
+        self.generated_preference_pages: dict[str, _GeneratedPreferencePage] = {}
+        generated_values = dict(preference_values or {})
+        generated_values.setdefault("ui/language", ui_language)
+        for key, enabled in auto_play_preferences.items():
+            generated_values.setdefault(f"preview/autoPlay/{key}", enabled)
+        generated_page_names = tuple(
+            dict.fromkeys(
+                definition.page
+                for definition in self.preference_registry.definitions()
+                if definition.editor != "custom"
+            )
         )
-        language_layout = QVBoxLayout(language_group)
-        language_row = QHBoxLayout()
-        language_row.addWidget(
-            QLabel(self.tr("Language / 语言"), language_group)
-        )
-        self.language_combo = QComboBox(language_group)
-        for label, value in (
-            (self.tr("System default / 系统默认"), "system"),
-            (self.tr("English / 英语"), "en"),
-            (self.tr("Chinese (Simplified) / 简体中文"), "zh_CN"),
-        ):
-            self.language_combo.addItem(label, value)
-        language_index = self.language_combo.findData(ui_language)
-        self.language_combo.setCurrentIndex(max(0, language_index))
-        language_row.addWidget(self.language_combo, 1)
-        language_layout.addLayout(language_row)
-        language_note = QLabel(
-            self.tr(
-                "Restart the application to apply the selected language. / "
-                "重启应用后，所选语言才会生效。"
-            ),
-            language_group,
-        )
-        language_note.setWordWrap(True)
-        language_note.setProperty("visualRole", "description")
-        language_layout.addWidget(language_note)
-        general_layout.addWidget(language_group)
-        general_layout.addStretch(1)
-        self.tabs.addTab(general_page, self.tr("General / 常规"))
+        for page_name in generated_page_names:
+            definitions = self.preference_registry.definitions_for_page(
+                page_name,
+                generated_only=True,
+            )
+            page = _GeneratedPreferencePage(
+                definitions,
+                generated_values,
+                self.tabs,
+            )
+            self.generated_preference_pages[page_name] = page
+            page_scroll_area = QScrollArea(self.tabs)
+            page_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+            page_scroll_area.setWidgetResizable(True)
+            page_scroll_area.setWidget(page)
+            install_shape_aware_scrollbars(page_scroll_area)
+            self.tabs.addTab(page_scroll_area, self.tr(page_name))
+            if page_name == "General":
+                note = QLabel(
+                    self.tr("Restart the application to apply the selected language."),
+                    page,
+                )
+                note.setWordWrap(True)
+                note.setProperty("visualRole", "description")
+                page.layout().insertWidget(page.layout().count() - 1, note)
 
-        playback_page = QWidget(self.tabs)
-        playback_layout = QVBoxLayout(playback_page)
-        playback_group = QGroupBox(self.tr("Automatic playback"), playback_page)
-        playback_group_layout = QVBoxLayout(playback_group)
+        language_control = self.generated_preference_pages[
+            "General"
+        ].control("ui/language")
+        if not isinstance(language_control, RoundedComboBox):
+            raise RuntimeError("The language preference editor is not a combo box.")
+        self.language_combo = language_control
         self.auto_play_checkboxes: dict[str, QCheckBox] = {}
-        for key, label in (
-            ("shp_animations", self.tr("Auto-play SHP animations")),
-            ("hva_animations", self.tr("Auto-play HVA animations")),
-            ("audio", self.tr("Auto-play audio")),
-            ("video", self.tr("Auto-play video")),
-        ):
-            checkbox = QCheckBox(label, playback_page)
-            checkbox.setChecked(auto_play_preferences[key])
-            self.auto_play_checkboxes[key] = checkbox
-            playback_group_layout.addWidget(checkbox)
-        playback_layout.addWidget(playback_group)
-        playback_layout.addStretch(1)
-        self.tabs.addTab(playback_page, self.tr("Playback"))
+        playback_page = self.generated_preference_pages.get("Playback")
+        if playback_page is not None:
+            for key in auto_play_preferences:
+                control = playback_page.control(f"preview/autoPlay/{key}")
+                if isinstance(control, QCheckBox):
+                    self.auto_play_checkboxes[key] = control
 
         self.mix_name_sources = MixNameSourcesPage(
             xcc_names_enabled,
@@ -2591,20 +3273,27 @@ class PreferencesDialog(QDialog):
             community_database_downloaded,
             self,
         )
-        self.tabs.addTab(self.mix_name_sources, self.tr("MIX Name Sources"))
+        self.tabs.addTab(
+            self.mix_name_sources,
+            self.tr("MIX Name Sources"),
+        )
 
         self.palette_sources = PaletteSourcesPage(
             palette_directory,
             palette_theater,
             palette_library_rules,
-            palette_use_categories_enabled,
             self,
+            interaction_help=interaction_help,
         )
         self.palette_sources_tab = QScrollArea(self.tabs)
         self.palette_sources_tab.setFrameShape(QFrame.Shape.NoFrame)
         self.palette_sources_tab.setWidgetResizable(True)
         self.palette_sources_tab.setWidget(self.palette_sources)
-        self.tabs.addTab(self.palette_sources_tab, self.tr("Palette Sources"))
+        install_shape_aware_scrollbars(self.palette_sources_tab)
+        self.tabs.addTab(
+            self.palette_sources_tab,
+            self.tr("Palette Sources"),
+        )
 
         self.system_integration = SystemIntegrationSettingsPage(
             system_integration_state,
@@ -2613,10 +3302,34 @@ class PreferencesDialog(QDialog):
             ),
             parent=self,
         )
-        self.tabs.addTab(self.system_integration, self.tr("System Integration"))
+        self.system_integration_tab = QScrollArea(self.tabs)
+        self.system_integration_tab.setFrameShape(QFrame.Shape.NoFrame)
+        self.system_integration_tab.setWidgetResizable(True)
+        self.system_integration_tab.setWidget(self.system_integration)
+        install_shape_aware_scrollbars(self.system_integration_tab)
+        self.tabs.addTab(
+            self.system_integration_tab,
+            self.tr("System Integration"),
+        )
+
+        self.logging = LoggingSettingsPage(
+            logging_enabled,
+            logging_categories,
+            self,
+            developer_mode=developer_mode,
+        )
+        self.logging_tab = QScrollArea(self.tabs)
+        self.logging_tab.setFrameShape(QFrame.Shape.NoFrame)
+        self.logging_tab.setWidgetResizable(True)
+        self.logging_tab.setWidget(self.logging)
+        install_shape_aware_scrollbars(self.logging_tab)
+        self.tabs.addTab(self.logging_tab, self.tr("Logging"))
 
         self.temporary_files = TemporaryFilesSettingsPage(self)
-        self.tabs.addTab(self.temporary_files, self.tr("Temporary Files"))
+        self.tabs.addTab(
+            self.temporary_files,
+            self.tr("Temporary Files"),
+        )
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -2633,11 +3346,41 @@ class PreferencesDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self.tabs)
         layout.addWidget(buttons)
+        self._tab_height_controller = ConnectedTabHeightController(
+            self,
+            self.tabs,
+            maximum_height=DYNAMIC_TAB_DIALOG_MAXIMUM_HEIGHT,
+            minimum_height=self.minimumHeight(),
+        )
+        self._tab_height_controller.initialize()
+        for combo_box in self.findChildren(QComboBox):
+            combo_box.installEventFilter(self)
+        for spin_box in self.findChildren(QAbstractSpinBox):
+            spin_box.installEventFilter(self)
+            line_edit = spin_box.lineEdit()
+            if line_edit is not None:
+                line_edit.installEventFilter(self)
+        for slider in self.findChildren(QAbstractSlider):
+            if not isinstance(slider, QScrollBar):
+                slider.installEventFilter(self)
         center_window_on_available_screen(
             self,
             self.parentWidget(),
             constrain_size=True,
+            reference_height=DYNAMIC_TAB_DIALOG_MAXIMUM_HEIGHT,
         )
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            target = watched
+            if isinstance(watched, QLineEdit):
+                parent = watched.parentWidget()
+                if isinstance(parent, QAbstractSpinBox):
+                    target = parent
+            if isinstance(target, (QComboBox, QAbstractSpinBox, QAbstractSlider)):
+                forward_wheel_event_to_parent(target, event)
+                return True
+        return super().eventFilter(watched, event)
 
     def accept(self) -> None:
         raw_directory = self.palette_sources.directory_edit.text().strip()
@@ -2682,6 +3425,37 @@ class _FixedWidthTabWidget(QTabWidget):
         self.setTabBar(_FixedWidthTabBar(self))
 
 
+# @arch mix-browser.window-close-button component | en: Paints the close-button face square so the top-level window controls its outer corner | zh: 关闭按钮底色按直角绘制，由顶层窗口控制外角
+class _WindowCloseButton(QToolButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pointer_inside = False
+
+    def enterEvent(self, event) -> None:
+        self._pointer_inside = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._pointer_inside = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        if self._pointer_inside:
+            option.state |= QStyle.StateFlag.State_MouseOver
+        painter = QStylePainter(self)
+        painter.fillRect(
+            self.rect(),
+            QColor("#c42b1c")
+            if self._pointer_inside and self.isEnabled()
+            else QColor("#ffffff"),
+        )
+        painter.drawControl(QStyle.ControlElement.CE_ToolButtonLabel, option)
+
+
 # @arch mix-browser.window component | en: Coordinates the MIX browser workspace | zh: 协调 MIX 浏览器工作区
 class MixBrowserWindow(QMainWindow):
     restart_requested = Signal()
@@ -2691,16 +3465,41 @@ class MixBrowserWindow(QMainWindow):
         task_executor: Executor,
         temporary_root: Path,
         *,
+        settings: UserPreferenceSettings,
         startup_executor: Executor,
         interaction_help: InteractionHelpCatalog,
         progress_controller: TaskProgressController,
         voxel_renderer_resources: VoxelRendererResources,
     ) -> None:
         super().__init__()
+        self.setObjectName("mixBrowserWindow")
         self.setWindowTitle(APPLICATION_DISPLAY_NAME)
+        self.setWindowFlags(
+            self.windowFlags() | Qt.WindowType.FramelessWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self._create_window_title_bar()
         self.setAcceptDrops(True)
         self._interaction_help = interaction_help
         self._voxel_renderer_resources = voxel_renderer_resources
+        interaction_help.register_gesture(
+            "mix-browser.move-window",
+            self.tr("Drag the title bar"),
+            self.tr("Move the application window."),
+            group=self.tr("Window controls"),
+        )
+        interaction_help.register_gesture(
+            "mix-browser.toggle-window-maximize",
+            self.tr("Double-click the title bar"),
+            self.tr("Maximize or restore the application window."),
+            group=self.tr("Window controls"),
+        )
+        interaction_help.register_gesture(
+            "mix-browser.resize-window",
+            self.tr("Drag a window edge"),
+            self.tr("Resize an application window or dialog."),
+            group=self.tr("Window controls"),
+        )
         interaction_help.register_gesture(
             "mix-browser.drop-actions",
             self.tr("Drop local files or folders"),
@@ -2743,29 +3542,103 @@ class MixBrowserWindow(QMainWindow):
             self.tr("Add or remove individual rows with Ctrl, or extend a contiguous selection with Shift."),
             group=self.tr("Files and tabs"),
         )
+        register_checkable_selection_interaction(
+            interaction_help,
+            group=checkable_selection_interaction_group(),
+        )
         interaction_help.register_gesture(
             "mix-browser.add-user-palette-by-drop",
             self.tr("Drag .pal files into the user palette library"),
             self.tr("In Preferences > Palette Sources, drop local .pal files into the library to copy them with a blank regular-expression rule."),
             group=self.tr("Palette library"),
+            include_in_global_guide=False,
         )
         interaction_help.register_gesture(
             "mix-browser.preview-image-zoom",
             self.tr("Use the mouse wheel over an image or model"),
             self.tr("Zoom the preview around the pointer."),
             group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
         )
         interaction_help.register_gesture(
             "mix-browser.preview-palette-wheel",
             self.tr("Use the mouse wheel over the palette selector"),
             self.tr("Select the previous or next palette candidate."),
             group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.preview-animation-playback-settings",
+            self.tr("Click the animation playback speed button"),
+            self.tr(
+                "Choose the frame playback speed. Use the speed reference to compare game levels."
+            ),
+            group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-frame-exclusion-syntax",
+            self.tr("Frame numbers and ranges"),
+            self.tr(
+                "Enter frame numbers or inclusive ranges. Examples: 3, 7-9; "
+                "3，7－9; 3、7–9; 3／7～9; 3 | 7~9. Separate entries with "
+                "punctuation, symbols, or whitespace. A hyphen, dash, or "
+                "tilde between numbers means a range; surrounding spaces are optional."
+            ),
+            group=self.tr("SHP frame export"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-frame-number-width-edit",
+            self.tr("Frame-number width options"),
+            self.tr(
+                "Choose a minimum digit width for numbered frame files. "
+                "Select the active minimum-width option again to edit it; "
+                "Reset restores 4 digits."
+            ),
+            group=self.tr("SHP frame export"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-frame-preview-multi-select",
+            self.tr("Ctrl-click or Shift-click preview frames"),
+            self.tr("Select multiple SHP frames in the export preview."),
+            group=self.tr("SHP frame export"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-frame-preview-context-menu",
+            self.tr("Right-click selected preview frames"),
+            self.tr(
+                "Choose Exclude selected frames to add them to the frame "
+                "exclusions, or Keep selected frames only to replace the "
+                "current frame filter."
+            ),
+            group=self.tr("SHP frame export"),
+            include_in_global_guide=False,
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-segment-multi-selection",
+            self.tr("Check or clear the Multi-select option"),
+            self.tr(
+                "Toggle between selecting one SHP frame segment and selecting multiple segments."
+            ),
+            group=self.tr("SHP frame segments"),
+        )
+        interaction_help.register_gesture(
+            "mix-browser.shp-segment-facing-multi-selection",
+            self.tr("Check or clear the Segment facing multi-select option"),
+            self.tr(
+                "Use the facing list to select multiple directions for a segment."
+            ),
+            group=self.tr("SHP frame segments"),
         )
         interaction_help.register_gesture(
             "mix-browser.preview-image-pan",
             self.tr("Drag an image with the left mouse button"),
             self.tr("Move a zoomed image within the preview area."),
             group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
         )
         interaction_help.register_gesture(
             "mix-browser.preview-model-rotate",
@@ -2776,12 +3649,14 @@ class MixBrowserWindow(QMainWindow):
                 "and underneath views. In Free rotation view, dragging rotates the model."
             ),
             group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
         )
         interaction_help.register_gesture(
             "mix-browser.preview-model-pan",
             self.tr("Drag a voxel model with the middle or right mouse button"),
             self.tr("Move a VXL or HVA model within the preview area."),
             group=self.tr("Image and model previews"),
+            include_in_global_guide=False,
         )
         interaction_help.register_gesture(
             "mix-browser.table-primary-sort",
@@ -2807,23 +3682,18 @@ class MixBrowserWindow(QMainWindow):
             group=self.tr("Table sorting"),
             include_in_global_guide=False,
         )
-        interaction_help.register_gesture(
-            "mix-browser.table-sorting-help-location",
-            self.tr("Table sorting options"),
-            self.tr(
-                "For sorting and clearing details, use the ? button in the corresponding table header."
-            ),
-            group=self.tr("Tables"),
-        )
         self._task_executor = task_executor
         self._startup_executor = startup_executor
         self._temporary_root = temporary_root
         self._progress_controller = progress_controller
         self._developer_tools_enabled = (
-            not getattr(sys, "frozen", False)
-            and os.environ.get("RA2AYRMB_DEVELOPER_TOOLS") == "1"
+            os.environ.get("RA2AYRMB_DEVELOPER_TOOLS") == "1"
         )
+        self._developer_fallback_palette_search_enabled = True
+        self._developer_version_update_controls_enabled = True
+        self._developer_container_association_diagnostics_enabled = True
         self._pages_by_path: dict[str, MixArchivePage | DirectoryBrowserPage] = {}
+        self._preview_hover_status_by_page: dict[QWidget, str] = {}
         self._unsaved_mix_roots: set[str] = set()
         self._saving_mix_roots: set[str] = set()
         self._untitled_mix_count = 0
@@ -2849,6 +3719,7 @@ class MixBrowserWindow(QMainWindow):
         )
         self._open_progress_dialog: TaskProgressDialog | None = None
         self._open_progress_tasks: dict[str, tuple[Future | None, str]] = {}
+        self._open_progress_failed = False
         self._next_open_task_id = 0
         self._pending_search_selections: dict[str, Path] = {}
         self._pending_search_opens: dict[str, Path] = {}
@@ -2864,6 +3735,9 @@ class MixBrowserWindow(QMainWindow):
         self._preview_futures: dict[str, tuple[int, Future]] = {}
         self._preview_cancellations: dict[int, Event] = {}
         self._preview_palette_base_results: dict[int, EntryPreviewResult] = {}
+        self._game_config_update_request_ids: dict[int, int] = {}
+        self._game_config_update_cancellations: dict[int, Event] = {}
+        self._game_config_update_futures: dict[int, Future] = {}
         self._pending_preview_path_key: str | None = None
         self._pending_preview_request_id: int | None = None
         self._pending_preview_start: Callable[[], None] | None = None
@@ -2874,6 +3748,7 @@ class MixBrowserWindow(QMainWindow):
         self._palette_catalog_preloads: dict[str, Future] = {}
         self._palette_catalog_cancellations: dict[str, Event] = {}
         self._palette_catalog_progress: dict[str, TaskProgressDialog] = {}
+        self._palette_catalog_expired_declined: set[str] = set()
         self._progress_tasks: dict[int, _ExternalProgressTask] = {}
         self._next_progress_task_id = 0
         self._mix_clipboard: _MixClipboard | None = None
@@ -2882,7 +3757,7 @@ class MixBrowserWindow(QMainWindow):
         self._modified_external_files: list[str] = []
         self._pending_external_hashes: set[str] = set()
         self._hashing_external_files: set[str] = set()
-        self._settings = create_application_settings()
+        self._settings = settings
         self._ui_language = self._settings.value("ui/language", "system", type=str)
         self._system_integration = SystemIntegrationApplication()
         self._pending_container_probe_results: dict[
@@ -2903,7 +3778,7 @@ class MixBrowserWindow(QMainWindow):
         self._community_database_size_bytes: int | None = None
         self._community_database_size_request_pending = False
         self._community_database_confirmation_page: MixNameSourcesPage | None = None
-        self._community_database_confirmation_box: QMessageBox | None = None
+        self._community_database_confirmation_box: YesNoQuestionDialog | None = None
         configured_name_game = self._settings.value(
             "mixNameSources/game",
             DEFAULT_MIX_NAME_GAME,
@@ -2916,11 +3791,11 @@ class MixBrowserWindow(QMainWindow):
             else DEFAULT_MIX_NAME_GAME
         )
         if self._selected_name_game != configured_name_game:
-            self._settings.setValue(
+            self._settings.set_preference(
                 "mixNameSources/game",
                 self._selected_name_game,
             )
-        self._settings.setValue(
+        self._settings.set_preference(
             "mixNameSources/community", self._community_names_enabled
         )
         palette_directory = self._settings.value(
@@ -2962,7 +3837,7 @@ class MixBrowserWindow(QMainWindow):
             migrated_palette_rules
         )
         if serialized_palette_rules != palette_library_setting:
-            self._settings.setValue(
+            self._settings.set_preference(
                 "preview/paletteLibrary",
                 serialized_palette_rules,
             )
@@ -3002,6 +3877,90 @@ class MixBrowserWindow(QMainWindow):
             "audio": self._settings.value("preview/autoPlay/audio", False, type=bool),
             "video": self._settings.value("preview/autoPlay/video", False, type=bool),
         }
+        (
+            playback_mode,
+            playback_game_mode,
+            playback_speed_level,
+            playback_custom_speed_fps,
+        ) = (
+            normalize_animation_playback_preferences(
+                self._settings.value(
+                    "preview/animationPlayback/mode",
+                    DEFAULT_ANIMATION_PLAYBACK_MODE,
+                    type=str,
+                ),
+                self._settings.value(
+                    "preview/animationPlayback/gameMode",
+                    DEFAULT_ANIMATION_GAME_MODE,
+                    type=str,
+                ),
+                self._settings.value(
+                    "preview/animationPlayback/speedLevel",
+                    DEFAULT_ANIMATION_SPEED_LEVEL,
+                    type=int,
+                ),
+                self._settings.value(
+                    "preview/animationPlayback/customSpeedFps",
+                    DEFAULT_ANIMATION_CUSTOM_SPEED_FPS,
+                    type=int,
+                ),
+            )
+        )
+        self._animation_playback_preferences = {
+            "mode": playback_mode,
+            "game_mode": playback_game_mode,
+            "speed_level": playback_speed_level,
+            "custom_speed_fps": playback_custom_speed_fps,
+        }
+        self._animation_fixed_interval_ms = self._settings.value(
+            "preview/animationPlayback/fixedIntervalMs",
+            DEFAULT_ANIMATION_FIXED_INTERVAL_MS,
+            type=int,
+        )
+        if not (
+            1
+            <= self._animation_fixed_interval_ms
+            <= MAX_ANIMATION_FIXED_INTERVAL_MS
+        ):
+            self._animation_fixed_interval_ms = DEFAULT_ANIMATION_FIXED_INTERVAL_MS
+        saved_animation_loop_mode = self._settings.value(
+            "preview/animationPlayback/loopMode",
+            "",
+            type=str,
+        )
+        self._animation_loop_mode = normalize_animation_loop_mode(
+            saved_animation_loop_mode
+        )
+        animation_loop_enabled_key = (
+            "preview/animationPlayback/loopEnabled"
+        )
+        legacy_export_loop_key = (
+            SHP_FRAME_EXPORT_PREFERENCE_PREFIX + "loopAnimation"
+        )
+        if self._settings.contains(animation_loop_enabled_key):
+            self._animation_loop_enabled = self._settings.value(
+                animation_loop_enabled_key,
+                DEFAULT_ANIMATION_LOOP_ENABLED,
+                type=bool,
+            )
+        elif saved_animation_loop_mode == ANIMATION_LOOP_NONE:
+            self._animation_loop_enabled = False
+        elif self._settings.contains(legacy_export_loop_key):
+            self._animation_loop_enabled = self._settings.value(
+                legacy_export_loop_key,
+                DEFAULT_ANIMATION_LOOP_ENABLED,
+                type=bool,
+            )
+        else:
+            self._animation_loop_enabled = self._settings.value(
+                "preview/animationPlayback/autoLoop",
+                DEFAULT_ANIMATION_LOOP_ENABLED,
+                type=bool,
+            )
+        self._settings.set_preference(
+            animation_loop_enabled_key,
+            self._animation_loop_enabled,
+        )
         default_background_mode = (
             "dark"
             if self.palette().color(QPalette.ColorRole.Base).lightness() < 128
@@ -3020,10 +3979,18 @@ class MixBrowserWindow(QMainWindow):
             "custom",
         }:
             self._preview_background_mode = "checkerboard"
+        legacy_export_background_color_key = (
+            "browser/shpFrameExport/preview/background/customColor"
+        )
+        legacy_export_background_color = self._settings.value(
+            legacy_export_background_color_key,
+            "#00a000",
+            type=str,
+        )
         custom_background = QColor(
             self._settings.value(
-                "preview/background/customColor",
-                "#00a000",
+                PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY,
+                legacy_export_background_color,
                 type=str,
             )
         )
@@ -3031,6 +3998,24 @@ class MixBrowserWindow(QMainWindow):
             custom_background.name(QColor.NameFormat.HexRgb)
             if custom_background.isValid()
             else "#00a000"
+        )
+        if (
+            not self._settings.contains(PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY)
+            and self._settings.contains(legacy_export_background_color_key)
+        ):
+            self._settings.set_preference(
+                PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY,
+                self._preview_background_color,
+            )
+        self._preview_shp_shadow_color = (
+            normalize_shp_shadow_color(
+                self._settings.value(
+                    "preview/shpShadowColor",
+                    DEFAULT_SHP_SHADOW_COLOR,
+                    type=str,
+                )
+            )
+            or DEFAULT_SHP_SHADOW_COLOR
         )
         self._preview_asset_boundaries_visible = self._settings.value(
             "preview/showAssetBoundaries",
@@ -3040,6 +4025,21 @@ class MixBrowserWindow(QMainWindow):
         self._preview_transparent_index_is_transparent = self._settings.value(
             "preview/transparentIndexIsTransparent",
             False,
+            type=bool,
+        )
+        self._preview_exclude_empty_shp_frames = self._settings.value(
+            "preview/excludeEmptySHPFrames",
+            False,
+            type=bool,
+        )
+        self._shp_segment_dropdown_wheel_disabled = self._settings.value(
+            SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY,
+            False,
+            type=bool,
+        )
+        self._shp_segment_presets_exempt_from_multi_select = self._settings.value(
+            SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY,
+            True,
             type=bool,
         )
         self._archive_loader = MixArchiveLoader(
@@ -3062,16 +4062,31 @@ class MixBrowserWindow(QMainWindow):
         self._preview_signals.palette_completed.connect(
             self._on_entry_palette_update_completed
         )
-        self._palette_catalog_signals = _PaletteCatalogSignals(self)
-        self._palette_catalog_signals.scan_started.connect(
-            self._on_palette_catalog_scan_started
+        self._preview_signals.game_config_completed.connect(
+            self._on_game_config_palette_update_completed
         )
+        self._palette_catalog_signals = _PaletteCatalogSignals(self)
         self._palette_catalog_signals.snapshot_completed.connect(
             self._on_palette_catalog_snapshot_completed
+        )
+        self._palette_catalog_signals.snapshot_cache_check_completed.connect(
+            self._on_palette_catalog_snapshot_cache_check_completed
+        )
+        self._palette_catalog_signals.snapshot_loading_started.connect(
+            self._on_palette_catalog_snapshot_loading_started
         )
         self._palette_catalog_signals.completed.connect(
             self._on_palette_catalog_refresh_completed
         )
+        self._developer_tools_signals = _DeveloperToolsSignals(self)
+        self._developer_tools_signals.art_references_completed.connect(
+            self._on_art_art_reference_scan_completed
+        )
+        self._developer_tools_signals.asset_navigation_completed.connect(
+            self._on_developer_asset_navigation_completed
+        )
+        self._developer_art_reference_progress: TaskProgressDialog | None = None
+        self._developer_asset_navigation_progress: TaskProgressDialog | None = None
         self._community_name_database_signals = _CommunityNameDatabaseSignals(self)
         self._community_name_database_signals.progress.connect(
             self._on_community_name_database_progress
@@ -3085,7 +4100,25 @@ class MixBrowserWindow(QMainWindow):
         self._directory_signals = _DirectorySignals(self)
         self._directory_signals.completed.connect(self._on_directory_loaded)
         self._search_dialogs: set[SearchResultsDialog] = set()
+        self._search_progress_dialogs: dict[
+            SearchResultsDialog,
+            TaskProgressDialog,
+        ] = {}
+        self._pending_search_hit_navigations: dict[
+            SearchResultsDialog,
+            tuple[SearchHit, bool],
+        ] = {}
+        self._pending_search_hit_setups: dict[
+            tuple[str, str],
+            tuple[SearchHit, bool],
+        ] = {}
+        self._shp_frame_export_dialogs: dict[int, ShpFrameExportDialog] = {}
+        self._shp_frame_export_tasks: dict[int, ShpFrameExportDialog] = {}
         self._search_copy_context: SearchResultsDialog | None = None
+        self._active_search_streams: dict[
+            SearchResultsDialog,
+            _SearchResultStream,
+        ] = {}
         self._search_signals = _SearchSignals(self)
         self._search_signals.completed.connect(self._on_recursive_search_completed)
         self._search_drag_signals = _SearchDragSignals(self)
@@ -3126,7 +4159,9 @@ class MixBrowserWindow(QMainWindow):
         self.tabs.setObjectName("MixArchiveTabs")
         self.tabs.setDocumentMode(True)
         self.tabs.setMovable(True)
-        self.tabs.setTabsClosable(True)
+        self.tabs.setTabsClosable(False)
+        self.tabs.tabBar().setDrawBase(False)
+        self.tabs.tabBar().setFixedHeight(26)
         self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.tabs.tabBar().setExpanding(False)
         self.tabs.tabBar().setContextMenuPolicy(
@@ -3135,7 +4170,6 @@ class MixBrowserWindow(QMainWindow):
         self.tabs.tabBar().customContextMenuRequested.connect(
             self._show_tab_context_menu
         )
-        self.tabs.tabCloseRequested.connect(self._close_tab)
         self.tabs.currentChanged.connect(self._on_current_tab_changed)
         self._search_action.setEnabled(False)
         self._sync_workspace_actions()
@@ -3144,39 +4178,31 @@ class MixBrowserWindow(QMainWindow):
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.container = QWidget(self)
+        self.container.setObjectName("workspacePanelArea")
         self.container_layout = QVBoxLayout(self.container)
         self.container_layout.setContentsMargins(0, 0, 0, 0)
         self._create_modified_file_banner()
         self.container_layout.addWidget(self._modified_file_banner)
         self.container_layout.addWidget(self.empty_state)
         self.container_layout.addWidget(self.tabs)
-        self.setCentralWidget(self.container)
-        # Preconfigure the preview that will be used by the first page.
-        self._prepared_entry_preview = _create_entry_preview(
-            self.tabs,
-            self._voxel_renderer_resources,
-            self._interaction_help,
-            self._palette_use_categories_enabled,
-            self._voxel_view_mode,
-        )
-        self._prepared_entry_preview.set_preview_background(
-            self._preview_background_mode,
-            self._preview_background_color,
-        )
-        self._prepared_entry_preview.set_asset_boundaries_visible(
-            self._preview_asset_boundaries_visible
-        )
-        self._prepared_entry_preview.set_transparent_index_transparent(
-            self._preview_transparent_index_is_transparent
-        )
-        self._create_split_status_bar()
+        self._window_root = QWidget(self)
+        self._window_root.setObjectName("windowRoot")
+        window_root_layout = QVBoxLayout(self._window_root)
+        window_root_layout.setContentsMargins(0, 0, 0, 0)
+        window_root_layout.setSpacing(0)
+        window_root_layout.addWidget(self._window_title_bar)
+        window_root_layout.addWidget(self.container, 1)
+        self.setCentralWidget(self._window_root)
+        # Prime the top-level surface before it is shown. Qt hides
+        # and recreates that native window if its first QOpenGLWidget is added
+        # later, which would expose the desktop during preview construction.
+        self._voxel_surface_anchor = QOpenGLWidget(self.tabs)
+        self._voxel_surface_anchor.setObjectName("VoxelPreviewSurfaceAnchor")
+        self._voxel_surface_anchor.hide()
+        self._configure_application_status_bar()
         self._sync_empty_state()
         self._register_drop_targets(self)
-
-    def _take_prepared_entry_preview(self) -> EntryPreviewPane | None:
-        preview = self._prepared_entry_preview
-        self._prepared_entry_preview = None
-        return preview
+        self._window_resize_controller = FramelessWindowResizeController(self)
 
     def prewarm_voxel_renderer(self) -> None:
         self._voxel_renderer_resources.initialize()
@@ -3187,6 +4213,10 @@ class MixBrowserWindow(QMainWindow):
         self._deferred_startup_work_started = True
         self._name_source_prewarm_timer.start(4000)
         self._cleanup_stale_clipboard_exports()
+
+    def preload_game_palette_catalog_snapshot(self) -> None:
+        if self._palette_directory is not None:
+            self._ensure_game_palette_catalog_snapshot(self._palette_directory)
 
     def _prewarm_name_sources_when_idle(self) -> None:
         if self._name_source_prewarm_started:
@@ -3199,6 +4229,7 @@ class MixBrowserWindow(QMainWindow):
             or self._open_progress_tasks
             or self._progress_tasks
             or self._palette_catalog_preloads
+            or self._palette_catalog_progress
         ):
             self._name_source_prewarm_timer.start(1000)
             return
@@ -3206,12 +4237,17 @@ class MixBrowserWindow(QMainWindow):
         self._startup_executor.submit(self._archive_loader.prewarm_name_sources)
 
     def _create_main_menus(self) -> None:
-        file_menu = self.menuBar().addMenu(self.tr("File"))
-        edit_menu = self.menuBar().addMenu(self.tr("Edit / 编辑"))
+        menu_bar = self._menu_bar
+        menu_bar.setObjectName("applicationMenuBar")
+        file_menu = RoundedMenu(self.tr("File"), menu_bar)
+        menu_bar.addMenu(file_menu)
+        edit_menu = RoundedMenu(self.tr("Edit / 编辑"), menu_bar)
+        menu_bar.addMenu(edit_menu)
         self._game_selection_action = QAction(self.tr("Game..."), self)
         self._game_selection_action.triggered.connect(self._open_game_selection)
-        self.menuBar().addAction(self._game_selection_action)
-        help_menu = self.menuBar().addMenu(self.tr("Help"))
+        menu_bar.addAction(self._game_selection_action)
+        help_menu = RoundedMenu(self.tr("Help"), menu_bar)
+        menu_bar.addMenu(help_menu)
 
         self._create_mix_action = QAction(self.tr("Create MIX Archive"), self)
         self._create_mix_action.triggered.connect(self._create_mix)
@@ -3328,6 +4364,48 @@ class MixBrowserWindow(QMainWindow):
         self._interaction_guide_action.triggered.connect(
             self._show_interaction_guide
         )
+        self._interaction_guide_button = InteractionHelpButton(
+            self._interaction_help,
+            self.tr("Interaction guide"),
+            self._window_title_bar,
+            align_popup_right=True,
+            size=30,
+        )
+        title_bar_layout = self._window_title_bar.layout()
+        if self._developer_tools_enabled:
+            self._developer_menu_button = QToolButton(self._window_title_bar)
+            self._developer_menu_button.setText(self.tr("Developer Mode"))
+            self._developer_menu_button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextOnly
+            )
+            self._developer_menu_button.setPopupMode(
+                QToolButton.ToolButtonPopupMode.InstantPopup
+            )
+            self._developer_menu_button.setFixedHeight(30)
+            developer_menu = RoundedMenu(self._developer_menu_button)
+            self._developer_options_action = QAction(
+                self.tr("Developer Options..."), self
+            )
+            self._developer_options_action.triggered.connect(
+                self._open_developer_options
+            )
+            self._art_art_check_action = QAction(
+                self.tr("art-to-art Segment Check..."), self
+            )
+            self._art_art_check_action.triggered.connect(
+                self._open_art_art_reference_check
+            )
+            developer_menu.addAction(self._developer_options_action)
+            developer_menu.addAction(self._art_art_check_action)
+            self._developer_menu_button.setMenu(developer_menu)
+            title_bar_layout.insertWidget(
+                title_bar_layout.indexOf(self._window_minimize_button),
+                self._developer_menu_button,
+            )
+        title_bar_layout.insertWidget(
+            title_bar_layout.indexOf(self._window_minimize_button),
+            self._interaction_guide_button,
+        )
         self._palette_naming_guide_action = QAction(
             self.tr("Asset Filename Guide for INI Palette References..."),
             self,
@@ -3373,33 +4451,568 @@ class MixBrowserWindow(QMainWindow):
         help_menu.addAction(self._palette_naming_guide_action)
         help_menu.addSeparator()
         help_menu.addAction(self._about_action)
-        self._interaction_guide_corner = QWidget(self.menuBar())
-        self._interaction_guide_corner.setFixedSize(30, 22)
-        corner_layout = QHBoxLayout(self._interaction_guide_corner)
-        corner_layout.setContentsMargins(0, 0, 8, 0)
-        corner_layout.setSpacing(0)
-        self._interaction_guide_button = InteractionHelpButton(
-            self._interaction_help,
-            self.tr("Interaction guide"),
-            self._interaction_guide_corner,
-            align_popup_right=True,
-        )
-        corner_layout.addWidget(self._interaction_guide_button)
-        self.menuBar().setCornerWidget(
-            self._interaction_guide_corner,
-            Qt.Corner.TopRightCorner,
-        )
         self._sync_workspace_actions()
+
+    def _create_window_title_bar(self) -> None:
+        title_bar = FramelessTitleBar(
+            self,
+            maximize_on_double_click=True,
+        )
+        title_bar.setObjectName("windowTitleBar")
+        title_bar.setFixedHeight(38)
+        layout = QHBoxLayout(title_bar)
+        layout.setContentsMargins(10, 0, 0, 0)
+        layout.setSpacing(8)
+
+        icon_label = QLabel(title_bar)
+        icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        icon_label.setFixedSize(18, 18)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_label.setScaledContents(False)
+        icon_label.setPixmap(
+            self.windowIcon().pixmap(
+                QSize(16, 16),
+                self.devicePixelRatioF(),
+            )
+        )
+        self._window_icon_label = icon_label
+        self._window_icon_screen_signal_connected = False
+        layout.addWidget(icon_label)
+
+        title_menu_group = QWidget(title_bar)
+        title_menu_layout = QHBoxLayout(title_menu_group)
+        title_menu_layout.setContentsMargins(0, 0, 0, 0)
+        title_menu_layout.setSpacing(2)
+
+        self._window_title_label = QLabel(self.windowTitle(), title_menu_group)
+        self._window_title_label.setObjectName("windowTitleLabel")
+        self._window_title_label.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
+        self._window_title_label.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
+        )
+        self._window_title_label.setMaximumWidth(260)
+        self._window_title_label.setToolTip(self.windowTitle())
+        self._window_title_label.setAccessibleName(self.windowTitle())
+        title_menu_layout.addWidget(self._window_title_label)
+
+        menu_container = QWidget(title_menu_group)
+        menu_container.setObjectName("titleBarMenuContainer")
+        menu_container.setFixedHeight(38)
+        menu_layout = QVBoxLayout(menu_container)
+        menu_layout.setContentsMargins(0, 6, 0, 0)
+        menu_layout.setSpacing(0)
+
+        self._menu_bar = QMenuBar(menu_container)
+        self._menu_bar.setObjectName("applicationMenuBar")
+        self._menu_bar.setFixedHeight(32)
+        self._menu_bar.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
+        )
+        menu_layout.addWidget(self._menu_bar)
+        title_menu_layout.addWidget(menu_container)
+        layout.addWidget(title_menu_group)
+        layout.addStretch(1)
+
+        minimize_button = self._create_window_control_button(
+            title_bar,
+            object_name="windowMinimizeButton",
+            tooltip=self.tr("Minimize"),
+            icon_name="minimize",
+        )
+        minimize_button.clicked.connect(self.showMinimized)
+        layout.addWidget(minimize_button)
+        self._window_minimize_button = minimize_button
+
+        self._maximize_button = self._create_window_control_button(
+            title_bar,
+            object_name="windowMaximizeButton",
+            tooltip=self.tr("Maximize"),
+            icon_name="maximize",
+        )
+        self._maximize_button.clicked.connect(self._toggle_maximized)
+        layout.addWidget(self._maximize_button)
+
+        close_icon = QIcon()
+        close_icon.addFile(
+            str(_WINDOW_CONTROL_ICON_DIR / "close.svg"),
+            QSize(24, 24),
+            QIcon.Mode.Normal,
+        )
+        close_icon.addFile(
+            str(_WINDOW_CONTROL_ICON_DIR / "close-hover.svg"),
+            QSize(24, 24),
+            QIcon.Mode.Active,
+        )
+        close_button = self._create_window_control_button(
+            title_bar,
+            object_name="windowCloseButton",
+            tooltip=self.tr("Close"),
+            icon=close_icon,
+            rounded_top_right_hover=True,
+        )
+        close_button.clicked.connect(self.close)
+        layout.addWidget(close_button)
+        self._window_title_bar = title_bar
+        self._update_window_control_state()
+
+    def _create_window_control_button(
+        self,
+        parent: QWidget,
+        *,
+        object_name: str,
+        tooltip: str,
+        icon_name: str | None = None,
+        icon: QIcon | None = None,
+        rounded_top_right_hover: bool = False,
+    ) -> QToolButton:
+        button_class = (
+            _WindowCloseButton
+            if rounded_top_right_hover
+            else QToolButton
+        )
+        button = button_class(parent)
+        button.setObjectName(object_name)
+        button.setProperty("flatButton", True)
+        button.setToolTip(tooltip)
+        button.setAccessibleName(tooltip)
+        button.setIcon(
+            icon
+            if icon is not None
+            else QIcon(str(_WINDOW_CONTROL_ICON_DIR / f"{icon_name}.svg"))
+        )
+        button.setIconSize(QSize(12, 12))
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.setAutoRaise(True)
+        button.setFixedSize(46, 37)
+        return button
+
+    def _toggle_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._update_window_control_state()
+
+    def _update_window_control_state(self) -> None:
+        button = getattr(self, "_maximize_button", None)
+        if button is None:
+            return
+        maximized = self.isMaximized()
+        tooltip = self.tr("Restore") if maximized else self.tr("Maximize")
+        button.setIcon(
+            QIcon(
+                str(
+                    _WINDOW_CONTROL_ICON_DIR
+                    / ("restore.svg" if maximized else "maximize.svg")
+                )
+            )
+        )
+        button.setToolTip(tooltip)
+        button.setAccessibleName(tooltip)
 
     def _show_interaction_guide(self) -> None:
         self._interaction_guide_button.show_help()
 
+    def _open_developer_options(self) -> None:
+        if not self._developer_tools_enabled:
+            return
+        dialog = DeveloperOptionsDialog(
+            fallback_palette_search_enabled=self._developer_fallback_palette_search_enabled,
+            version_update_controls_enabled=self._developer_version_update_controls_enabled,
+            container_association_diagnostics_enabled=(
+                self._developer_container_association_diagnostics_enabled
+            ),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._developer_fallback_palette_search_enabled = (
+            dialog.fallback_palette_search.isChecked()
+        )
+        self._developer_version_update_controls_enabled = (
+            dialog.version_update_controls.isChecked()
+        )
+        self._developer_container_association_diagnostics_enabled = (
+            dialog.container_association_diagnostics.isChecked()
+        )
+
+    def _open_art_art_reference_check(self) -> None:
+        if not self._developer_tools_enabled:
+            return
+        directory = self._palette_directory
+        if directory is None or not directory.is_dir():
+            QMessageBox.information(
+                self,
+                self.tr("Art-to-Art Segment Check"),
+                self.tr("Set a game directory before running the cached configuration check."),
+            )
+            return
+        if self._developer_art_reference_progress is not None:
+            return
+        search_roots = self._art_asset_search_roots()
+        cancellation = TaskCancellationToken()
+        progress = TaskProgressDialog(
+            self._progress_controller,
+            self.tr("Checking Art-to-Art References"),
+            self.tr("Reading cached Art configuration and checking asset targets..."),
+            toast_subject=self.tr("Art-to-Art Reference Check"),
+            mode=ProgressMode.INDETERMINATE,
+            cancel_callback=cancellation.cancel,
+            parent=self,
+        )
+        self._developer_art_reference_progress = progress
+        progress.open()
+        future = self._task_executor.submit(
+            scan_cached_art_art_references_and_assets,
+            directory,
+            search_roots,
+            self._archive_loader,
+            cancellation_requested=cancellation.is_cancelled,
+        )
+        future.add_done_callback(
+            lambda completed, task_dialog=progress: self._forward_art_art_reference_scan(
+                task_dialog,
+                completed,
+            )
+        )
+
+    def _forward_art_art_reference_scan(
+        self,
+        progress: TaskProgressDialog,
+        future: Future,
+    ) -> None:
+        try:
+            result = future.result()
+        except (CancelledError, InterruptedError):
+            result = None
+            error = "cancelled"
+        except Exception as exc:
+            result = None
+            error = str(exc)
+        else:
+            error = ""
+        try:
+            self._developer_tools_signals.art_references_completed.emit(
+                progress,
+                result,
+                error,
+            )
+        except RuntimeError:
+            return
+
+    @Slot(object, object, str)
+    def _on_art_art_reference_scan_completed(
+        self,
+        progress_value: object,
+        result_value: object,
+        error: str,
+    ) -> None:
+        if not isinstance(progress_value, TaskProgressDialog):
+            return
+        progress = progress_value
+        if self._developer_art_reference_progress is progress:
+            self._developer_art_reference_progress = None
+        result = (
+            result_value
+            if isinstance(result_value, ArtArtReferenceScanResult)
+            else ArtArtReferenceScanResult((), frozenset(), ())
+        )
+        shown = False
+
+        def present() -> None:
+            nonlocal shown
+            if shown:
+                return
+            shown = True
+            if error == "cancelled":
+                return
+            if error:
+                QMessageBox.warning(
+                    self,
+                    self.tr("Art-to-Art Segment Check"),
+                    self.tr("The cached configuration check failed: {0}").format(error),
+                )
+                return
+            dialog = ArtArtReferenceDialog(
+                result.references,
+                jump_requested=lambda asset, roots=result.search_roots: self._navigate_to_art_asset(
+                    asset,
+                    search_roots=roots,
+                ),
+                available_assets=result.available_assets,
+                parent=self,
+            )
+            dialog.setModal(False)
+            dialog.setWindowModality(Qt.WindowModality.NonModal)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+
+        progress.hidden.connect(present)
+        progress.helper_unavailable.connect(present)
+        progress.finish(show_toast=False, dismiss_delay_ms=0)
+
+    # @arch mix-browser.active-search-root utility | en: Resolves the root used by recursive search from the active browser page | zh: 根据当前浏览器页面解析递归搜索使用的根目录
+    def _active_recursive_search_root(self) -> SearchRoot | None:
+        page = self.tabs.currentWidget()
+        if not isinstance(page, (MixArchivePage, DirectoryBrowserPage)):
+            return None
+        while page.ancestors:
+            root_page = self._pages_by_path.get(page.ancestors[0][0])
+            if not isinstance(root_page, (MixArchivePage, DirectoryBrowserPage)):
+                break
+            page = root_page
+
+        if isinstance(page, DirectoryBrowserPage):
+            return SearchRoot(
+                directory=DirectoryPageLocation(
+                    page.directory,
+                    page.path_key,
+                    page.display_title,
+                    page.ancestors,
+                )
+            )
+        return SearchRoot(
+            archive=ArchivePageLocation(
+                page.archive,
+                page.path_key,
+                page.display_title,
+                page.location_text,
+                page.ancestors,
+            )
+        )
+
+    def _game_directory_search_root(self) -> SearchRoot | None:
+        directory = self._palette_directory
+        if directory is None or not directory.is_dir():
+            return None
+        root_path = directory.resolve()
+        return SearchRoot(
+            directory=DirectoryPageLocation(
+                root_path,
+                str(root_path).casefold(),
+                root_path.name or str(root_path),
+                (),
+            )
+        )
+
+    def _art_asset_search_roots(self) -> tuple[SearchRoot, ...]:
+        roots: list[SearchRoot] = []
+        labels: set[str] = set()
+        for root in (
+            self._active_recursive_search_root(),
+            self._game_directory_search_root(),
+        ):
+            if root is None or root.label.casefold() in labels:
+                continue
+            roots.append(root)
+            labels.add(root.label.casefold())
+        return tuple(roots)
+
+    def _navigate_to_art_asset(
+        self,
+        asset_name: str,
+        *,
+        search_roots: tuple[SearchRoot, ...] | None = None,
+    ) -> None:
+        if not asset_name or self._developer_asset_navigation_progress is not None:
+            return
+        roots = (
+            search_roots
+            if search_roots is not None
+            else self._art_asset_search_roots()
+        )
+        if not roots:
+            self.statusBar().showMessage(
+                self.tr("Set a game directory before jumping to an Art asset."),
+                5000,
+            )
+            return
+        cancellation = TaskCancellationToken()
+        progress = TaskProgressDialog(
+            self._progress_controller,
+            self.tr("Locating Art Asset"),
+            self.tr("Searching available locations for {0}...").format(asset_name),
+            toast_subject=self.tr("Art Asset Search"),
+            mode=ProgressMode.INDETERMINATE,
+            cancel_callback=cancellation.cancel,
+            parent=self,
+        )
+        self._developer_asset_navigation_progress = progress
+        progress.open()
+        future = self._task_executor.submit(
+            search_art_asset_in_roots,
+            asset_name,
+            roots,
+            self._archive_loader,
+            cancellation_requested=cancellation.is_cancelled,
+        )
+        future.add_done_callback(
+            lambda completed, task_dialog=progress, requested=asset_name: self._forward_developer_asset_navigation(
+                task_dialog,
+                requested,
+                completed,
+            )
+        )
+
+    def _forward_developer_asset_navigation(
+        self,
+        progress: TaskProgressDialog,
+        asset_name: str,
+        future: Future,
+    ) -> None:
+        try:
+            outcome = future.result()
+        except (CancelledError, InterruptedError):
+            outcome = None
+            error = "cancelled"
+        except Exception as exc:
+            outcome = None
+            error = str(exc)
+        else:
+            error = ""
+        try:
+            self._developer_tools_signals.asset_navigation_completed.emit(
+                progress,
+                (asset_name, outcome),
+                error,
+            )
+        except RuntimeError:
+            return
+
+    @Slot(object, object, str)
+    def _on_developer_asset_navigation_completed(
+        self,
+        progress_value: object,
+        result_value: object,
+        error: str,
+    ) -> None:
+        if not isinstance(progress_value, TaskProgressDialog):
+            return
+        progress = progress_value
+        if self._developer_asset_navigation_progress is progress:
+            self._developer_asset_navigation_progress = None
+        asset_name = ""
+        outcome = None
+        if isinstance(result_value, tuple) and len(result_value) == 2:
+            asset_name = str(result_value[0])
+            outcome = result_value[1]
+        shown = False
+
+        def present() -> None:
+            nonlocal shown
+            if shown:
+                return
+            shown = True
+            if error == "cancelled":
+                return
+            if error:
+                self.statusBar().showMessage(
+                    self.tr("Could not search for {0}: {1}").format(asset_name, error),
+                    7000,
+                )
+                return
+            if not isinstance(outcome, SearchOutcome) or not outcome.hits:
+                self.statusBar().showMessage(
+                    self.tr("The referenced Art asset was not found: {0}").format(
+                        asset_name
+                    ),
+                    7000,
+                )
+                return
+            self._show_search_hit(outcome.hits[0])
+
+        progress.hidden.connect(present)
+        progress.helper_unavailable.connect(present)
+        progress.finish(show_toast=False, dismiss_delay_ms=0)
+
+    def _navigate_to_config_source(self, source: str) -> None:
+        if not source:
+            return
+        source_parts = source.split("!")
+        root_path = Path(source_parts[0])
+        if len(source_parts) == 1:
+            if root_path.is_file():
+                self._show_search_hit(
+                    SearchHit(root_path.name, "INI", physical_path=root_path),
+                )
+            return
+        try:
+            session = self._archive_loader.create_session()
+            archive = session.load(root_path)
+            root_key = str(root_path.resolve()).casefold()
+            location = ArchivePageLocation(
+                archive,
+                root_key,
+                root_path.name,
+                str(root_path),
+                (),
+            )
+            locations = [location]
+            for nested_name in source_parts[1:-1]:
+                entry = next(
+                    (
+                        candidate
+                        for candidate in archive.entries
+                        if Path((candidate.name or "").replace("\\", "/")).name.casefold()
+                        == nested_name.casefold()
+                    ),
+                    None,
+                )
+                if entry is None:
+                    return
+                archive = session.load_nested(archive, entry)
+                location = ArchivePageLocation(
+                    archive,
+                    f"{location.key}!{entry.file_id:08x}",
+                    nested_name,
+                    f"{location.location_text} > {nested_name}",
+                    (*location.ancestors, (location.key, location.title)),
+                )
+                locations.append(location)
+            entry = next(
+                (
+                    candidate
+                    for candidate in archive.entries
+                    if Path((candidate.name or "").replace("\\", "/")).name.casefold()
+                    == source_parts[-1].casefold()
+                ),
+                None,
+            )
+            if entry is None:
+                return
+            self._show_search_hit(
+                SearchHit(
+                    "!".join(source_parts),
+                    "INI",
+                    archive_chain=tuple(locations),
+                    entry_id=entry.file_id,
+                )
+            )
+        except (OSError, ValueError):
+            self.statusBar().showMessage(
+                self.tr("The configuration source is no longer available."),
+                5000,
+            )
+
     def _open_about(self) -> None:
-        AboutDialog(self).exec()
+        dialog = AboutDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _open_version_updates(self) -> None:
         self._present_version_updates(
-            show_dont_show_again=self._developer_tools_enabled
+            show_dont_show_again=(
+                self._developer_tools_enabled
+                and self._developer_version_update_controls_enabled
+            )
         )
 
     def show_startup_version_updates(self) -> None:
@@ -3416,10 +5029,16 @@ class MixBrowserWindow(QMainWindow):
             or self._open_progress_tasks
             or self._progress_tasks
             or self._palette_catalog_preloads
+            or self._palette_catalog_progress
         ):
             QTimer.singleShot(500, self.show_startup_version_updates)
             return
-        self._present_version_updates(show_dont_show_again=True)
+        self._present_version_updates(
+            show_dont_show_again=(
+                not self._developer_tools_enabled
+                or self._developer_version_update_controls_enabled
+            )
+        )
 
     def _present_version_updates(self, *, show_dont_show_again: bool) -> None:
         dialog = VersionUpdatesDialog(
@@ -3429,11 +5048,235 @@ class MixBrowserWindow(QMainWindow):
         dialog.exec()
         if show_dont_show_again:
             dismissed_key = f"startup/versionUpdatesDismissed/{__version__}"
-            self._settings.setValue(dismissed_key, dialog.dont_show_again)
+            self._settings.set_state(dismissed_key, dialog.dont_show_again)
             self._settings.sync()
 
     def _open_preview_support(self) -> None:
         PreviewSupportDialog(self).exec()
+
+    def _current_shp_export_source(
+        self,
+        page,
+    ) -> tuple[str, EntryPreviewResult] | None:
+        result = page.preview.shp_export_result()
+        entry = page.preview_entry
+        if result is None or entry is None:
+            return None
+        if isinstance(entry, MixEntry):
+            source_name = entry.name or f"{entry.file_id:08X}.shp"
+        else:
+            source_name = entry.path.name
+        return source_name, result
+
+    def _open_shp_frame_export(
+        self,
+        page,
+        *,
+        _setup_ready: bool = False,
+    ) -> ShpFrameExportDialog | None:
+        source = self._current_shp_export_source(page)
+        if source is None:
+            return None
+        dialog_key = id(page)
+        existing_dialog = self._shp_frame_export_dialogs.get(dialog_key)
+        if existing_dialog is not None:
+            existing_dialog.show()
+            existing_dialog.raise_()
+            existing_dialog.activateWindow()
+            return None
+
+        if not _setup_ready:
+            self._run_with_setup_progress(
+                self.tr("Preparing SHP Frame Export"),
+                self.tr("Preparing the SHP frame export dialog..."),
+                self.tr("the SHP frame export dialog"),
+                lambda target=page: self._open_shp_frame_export(
+                    target,
+                    _setup_ready=True,
+                ),
+                toast_subject=self.tr("SHP Frame Export"),
+                after=lambda dialog: dialog.exec()
+                if isinstance(dialog, ShpFrameExportDialog)
+                else None,
+            )
+            return None
+
+        default_output_directory = user_data_directory() / "shp-frame-exports"
+        settings_prefix = SHP_FRAME_EXPORT_PREFERENCE_PREFIX
+
+        def export_definition(suffix: str) -> UserPreferenceDefinition:
+            definition = self._settings.registry.get(settings_prefix + suffix)
+            if definition is None:
+                raise RuntimeError(
+                    f"SHP export preference {suffix!r} is not registered."
+                )
+            return definition
+
+        def read_export_value(suffix: str) -> object:
+            definition = export_definition(suffix)
+            return self._settings.value(
+                definition.key,
+                definition.default,
+                type=definition.value_type,
+            )
+
+        def valid_export_choice(suffix: str) -> object:
+            definition = export_definition(suffix)
+            value = read_export_value(suffix)
+            valid_values = {choice.value for choice in definition.choices}
+            return value if value in valid_values else definition.default
+
+        def valid_export_integer(suffix: str) -> int:
+            definition = export_definition(suffix)
+            value = int(read_export_value(suffix))
+            if (
+                definition.minimum is not None
+                and definition.maximum is not None
+                and definition.minimum <= value <= definition.maximum
+            ):
+                return value
+            return int(definition.default)
+
+        saved_output_directory = str(read_export_value("outputDirectory"))
+        if not saved_output_directory.strip():
+            saved_output_directory = str(default_output_directory)
+        image_format = valid_export_choice("imageFormat")
+        preferences = {
+            "output_directory": saved_output_directory,
+            "separator": str(read_export_value("separator")) or "_",
+            "image_format": image_format,
+            "jpeg_suffix": valid_export_choice("jpegSuffix"),
+            "tiff_suffix": valid_export_choice("tiffSuffix"),
+            "image_quality": valid_export_integer("imageQuality"),
+            "animation_loop_enabled": self._animation_loop_enabled,
+            "png_compression": valid_export_integer("pngCompression"),
+            "tiff_compression": valid_export_choice("tiffCompression"),
+            "gif_colors": valid_export_integer("gifColors"),
+            "numbering": valid_export_choice("numbering"),
+            "minimum_frame_digits": valid_export_integer("minimumFrameDigits"),
+            "create_subfolder": bool(read_export_value("createSubfolder")),
+            "overwrite": bool(read_export_value("overwrite")),
+        }
+
+        dialog = ShpFrameExportDialog(
+            source[0],
+            source[1],
+            preferences,
+            preview_width=page.preview.width(),
+            preview_height=page.preview.height(),
+            settings=self._settings,
+            interaction_help=self._interaction_help,
+            progress_controller=self._progress_controller,
+            task_executor=self._task_executor,
+            parent=self,
+        )
+        page.destroyed.connect(
+            lambda _object=None, key=dialog_key: self._close_shp_frame_export_dialog(
+                key
+            )
+        )
+        dialog.export_requested.connect(
+            lambda export_dialog=dialog: self._start_shp_frame_export(export_dialog)
+        )
+        dialog.animation_playback_preference_changed.connect(
+            self._set_animation_playback_preferences
+        )
+        dialog.animation_fixed_interval_preference_changed.connect(
+            self._set_animation_fixed_interval_preference
+        )
+        dialog.animation_loop_mode_preference_changed.connect(
+            self._set_animation_loop_mode_preference
+        )
+        dialog.animation_loop_enabled_preference_changed.connect(
+            self._set_animation_loop_enabled_preference
+        )
+        dialog.shp_segment_dropdown_wheel_preference_changed.connect(
+            self._set_shp_segment_dropdown_wheel_disabled
+        )
+        dialog.shp_segment_presets_multi_select_preference_changed.connect(
+            self._set_shp_segment_presets_exempt_from_multi_select
+        )
+        dialog.preview_background_custom_color_changed.connect(
+            self._set_preview_background_custom_color
+        )
+        dialog.game_config_version_changed.connect(
+            lambda version, target_page=page, target_dialog=dialog: self._set_export_dialog_game_config_version(
+                target_page,
+                target_dialog,
+                version,
+            )
+        )
+        dialog.finished.connect(
+            lambda _result, key=dialog_key, export_dialog=dialog: self._remove_shp_frame_export_dialog(
+                key,
+                export_dialog,
+            )
+        )
+        dialog.finished.connect(
+            lambda _result, target=dialog: self._cancel_game_config_palette_update(
+                target
+            )
+        )
+        self._shp_frame_export_dialogs[dialog_key] = dialog
+        return dialog
+
+    def _remove_shp_frame_export_dialog(
+        self,
+        key: int,
+        dialog: ShpFrameExportDialog,
+    ) -> None:
+        if self._shp_frame_export_dialogs.get(key) is dialog:
+            self._shp_frame_export_dialogs.pop(key, None)
+
+    def _close_shp_frame_export_dialog(self, key: int) -> None:
+        dialog = self._shp_frame_export_dialogs.get(key)
+        if dialog is None:
+            return
+        if is_qobject_valid(dialog):
+            dialog.close()
+        else:
+            self._shp_frame_export_dialogs.pop(key, None)
+
+    def _start_shp_frame_export(self, dialog: ShpFrameExportDialog) -> None:
+        context = dialog.export_context()
+        if context is None:
+            return
+        source_name, result, palette_index = context
+        try:
+            options = dialog.export_options()
+            total = len(selected_shp_frame_numbers_for_result(result, options))
+        except (OSError, ValueError, ApplicationApiError):
+            return
+
+        task_id, task = self._start_progress_task(
+            "shp_export",
+            source_name,
+            self.tr("Exporting selected SHP frames..."),
+            total=total,
+            progress_owner=dialog,
+        )
+        dialog.set_export_running(True)
+        self._shp_frame_export_tasks[task_id] = dialog
+        report_progress = lambda completed, task_total: self._external_open_signals.progress.emit(
+            task_id,
+            completed,
+            task_total,
+        )
+        task.future = self._task_executor.submit(
+            self._application_api.export_shp_frames_from_preview,
+            result,
+            source_name,
+            options,
+            palette_index=palette_index,
+            progress=report_progress,
+            cancellation_requested=task.cancellation.is_cancelled,
+        )
+        task.future.add_done_callback(
+            lambda completed, pending_id=task_id: self._forward_progress_task(
+                pending_id,
+                completed,
+            )
+        )
 
     def _open_game_selection(self) -> None:
         dialog = GameSelectionDialog(
@@ -3454,9 +5297,12 @@ class MixBrowserWindow(QMainWindow):
             key: label
             for key, label, _database_group in MIX_NAME_GAME_GROUPS
         }
-        game_label = self.tr(game_labels[game])
+        game_label = QCoreApplication.translate(
+            "MixNameGameLabel",
+            game_labels[game],
+        )
         self._selected_name_game = game
-        self._settings.setValue("mixNameSources/game", game)
+        self._settings.set_preference("mixNameSources/game", game)
         self._archive_loader.set_active_name_game(game)
         self._archive_load_session = self._archive_loader.create_session()
         self._reload_open_archives()
@@ -3513,23 +5359,119 @@ class MixBrowserWindow(QMainWindow):
         message.exec()
 
         if dont_show_checkbox.isChecked():
-            self._settings.setValue("startup/dismissGameDirectoryPrompt", True)
+            self._settings.set_state("startup/dismissGameDirectoryPrompt", True)
             self._settings.sync()
         if message.clickedButton() is set_directory_button:
             self._open_preferences("palette")
 
-    def _open_preferences(self, initial_tab: str = "playback") -> None:
-        try:
-            system_state = self._system_integration.get_state()
-        except ApplicationApiError as exc:
+    def _open_preferences(
+        self,
+        initial_tab: str = "playback",
+        *,
+        after_close: Callable[[], None] | None = None,
+    ) -> None:
+        def present(dialog: PreferencesDialog) -> None:
+            try:
+                self._present_preferences_dialog(
+                    dialog,
+                    after_close=after_close,
+                )
+            finally:
+                # A closed dialog can remain reachable through Python reference
+                # cycles. Dispose of it explicitly instead of letting cyclic GC
+                # tear down its widget tree during an ancestor repolish.
+                dialog.deleteLater()
+
+        self._run_with_setup_progress(
+            self.tr("Preparing Preferences"),
+            self.tr("Preparing the Preferences window..."),
+            self.tr("the Preferences window"),
+            lambda: self._prepare_preferences_dialog(initial_tab),
+            toast_subject=self.tr("Preferences"),
+            after=present,
+            error_presenter=self._report_preferences_open_error,
+            show_toast=False,
+        )
+
+    def _report_preferences_open_error(self, error: Exception) -> None:
+        if isinstance(error, ApplicationApiError):
             QMessageBox.warning(
                 self,
                 self.tr("System Integration"),
-                self.tr("The Windows registration state could not be read: {0}").format(
-                    exc.message
-                ),
+                self.tr(
+                    "The Windows registration state could not be read: {0}"
+                ).format(error.message),
             )
             return
+        self.statusBar().showMessage(
+            self.tr("Unable to prepare {0}: {1}").format(
+                self.tr("the Preferences window"),
+                str(error),
+            ),
+            10000,
+        )
+
+    def _prepare_preferences_dialog(
+        self,
+        initial_tab: str,
+    ) -> PreferencesDialog:
+        system_state = self._system_integration.get_state()
+        logging_enabled, logging_categories = load_application_logging_preferences(
+            self._settings
+        )
+        preference_registry = self._settings.registry
+        preference_values = {
+            definition.key: self._settings.value(
+                definition.key,
+                definition.default,
+                type=definition.value_type,
+            )
+            for definition in preference_registry.definitions()
+            if definition.editor != "custom"
+        }
+        preference_values.update(
+            {
+                "ui/language": self._ui_language,
+                **{
+                    f"preview/autoPlay/{key}": value
+                    for key, value in self._auto_play_preferences.items()
+                },
+                "preview/animationPlayback/mode": self._animation_playback_preferences[
+                    "mode"
+                ],
+                "preview/animationPlayback/gameMode": self._animation_playback_preferences[
+                    "game_mode"
+                ],
+                "preview/animationPlayback/speedLevel": self._animation_playback_preferences[
+                    "speed_level"
+                ],
+                "preview/animationPlayback/customSpeedFps": self._animation_playback_preferences[
+                    "custom_speed_fps"
+                ],
+                "preview/animationPlayback/fixedIntervalMs": self._animation_fixed_interval_ms,
+                "preview/animationPlayback/loopMode": self._animation_loop_mode,
+                "preview/animationPlayback/loopEnabled": self._animation_loop_enabled,
+                "preview/background/mode": self._preview_background_mode,
+                "preview/background/customColor": self._preview_background_color,
+                "preview/shpShadowColor": self._preview_shp_shadow_color,
+                "preview/showAssetBoundaries": self._preview_asset_boundaries_visible,
+                "preview/transparentIndexIsTransparent": self._preview_transparent_index_is_transparent,
+                "preview/excludeEmptySHPFrames": self._preview_exclude_empty_shp_frames,
+                "preview/paletteUseCategories": self._palette_use_categories_enabled,
+                SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY: self._shp_segment_dropdown_wheel_disabled,
+                SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY: self._shp_segment_presets_exempt_from_multi_select,
+                "preview/voxelViewMode": self._voxel_view_mode,
+                "browser/searchStopOnExactNameMatch": self._settings.value(
+                    "browser/searchStopOnExactNameMatch",
+                    self._settings.value(
+                        "browser/searchStopOnExactNameSuffix",
+                        False,
+                        type=bool,
+                    ),
+                    type=bool,
+                ),
+            }
+        )
         dialog = PreferencesDialog(
             self._auto_play_preferences,
             self._xcc_names_enabled,
@@ -3538,8 +5480,9 @@ class MixBrowserWindow(QMainWindow):
             str(self._palette_directory or ""),
             self._palette_theater,
             self._palette_library_rules,
-            self._palette_use_categories_enabled,
             system_state,
+            logging_enabled,
+            logging_categories,
             self._settings.value(
                 SHOW_BASIC_OPERATION_DIALOG_ONLY_ON_ISSUES_KEY,
                 False,
@@ -3547,7 +5490,21 @@ class MixBrowserWindow(QMainWindow):
             ),
             self._ui_language,
             self,
+            interaction_help=self._interaction_help,
+            preference_registry=preference_registry,
+            preference_values=preference_values,
+            developer_mode=self._developer_tools_enabled,
         )
+        if initial_tab == "palette":
+            dialog.tabs.setCurrentWidget(dialog.palette_sources_tab)
+        return dialog
+
+    def _present_preferences_dialog(
+        self,
+        dialog: PreferencesDialog,
+        *,
+        after_close: Callable[[], None] | None = None,
+    ) -> None:
         dialog.system_integration.open_container_default_requested.connect(
             lambda extension, page=dialog.system_integration: self._open_container_default_from_preferences(
                 extension,
@@ -3569,13 +5526,16 @@ class MixBrowserWindow(QMainWindow):
         dialog.temporary_files.open_folder_requested.connect(
             self._open_temporary_file_folder
         )
-        if initial_tab == "palette":
-            dialog.tabs.setCurrentWidget(dialog.palette_sources_tab)
+        dialog.logging.open_folder_requested.connect(
+            self._open_application_log_folder
+        )
         self._count_temporary_files(dialog.temporary_files)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             previous_language = self._ui_language
             state_before_apply = self._system_integration.get_state()
             if not self._apply_preferences(dialog):
+                if after_close is not None:
+                    after_close()
                 return
             current_state = self._system_integration.get_state()
             previous_handlers = state_before_apply.get(
@@ -3592,6 +5552,7 @@ class MixBrowserWindow(QMainWindow):
                     default_sample_extensions.append(extension)
                 elif (
                     self._developer_tools_enabled
+                    and self._developer_container_association_diagnostics_enabled
                     and bool(state_before_apply.get("container_file_is_default", {}).get(extension))
                     and not bool(current_handlers.get(extension))
                     and bool(current_defaults.get(extension))
@@ -3637,6 +5598,8 @@ class MixBrowserWindow(QMainWindow):
                 restart_dialog.exec()
                 if restart_dialog.clickedButton() is restart_button:
                     self.restart_requested.emit()
+        if after_close is not None:
+            after_close()
 
     def _count_temporary_files(self, page: TemporaryFilesSettingsPage) -> None:
         page.show_counting()
@@ -3833,6 +5796,23 @@ class MixBrowserWindow(QMainWindow):
                 ),
             )
 
+    def _open_application_log_folder(self) -> None:  # @arch mix-browser.open-application-log-folder handler | en: Opens the application log folder in the system file manager | zh: 在系统文件管理器中打开应用日志文件夹
+        log_directory = application_log_path().parent
+        try:
+            opened = QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(log_directory))
+            )
+        except Exception:
+            opened = False
+        if not opened:
+            QMessageBox.warning(
+                self,
+                self.tr("Logging"),
+                self.tr("Could not open the log folder:\n{0}").format(
+                    log_directory
+                ),
+            )
+
     def _apply_preferences(self, dialog: PreferencesDialog) -> bool:
         palette_page = dialog.palette_sources
         import_failures = palette_page.commit_pending_palette_imports()
@@ -3877,8 +5857,11 @@ class MixBrowserWindow(QMainWindow):
         ):
             self._xcc_names_enabled = xcc_enabled
             self._community_names_enabled = community_enabled
-            self._settings.setValue("mixNameSources/xcc", xcc_enabled)
-            self._settings.setValue("mixNameSources/community", community_enabled)
+            self._settings.set_preference("mixNameSources/xcc", xcc_enabled)
+            self._settings.set_preference(
+                "mixNameSources/community",
+                community_enabled,
+            )
             self._archive_loader.set_name_sources(
                 xcc=xcc_enabled,
                 community=community_enabled,
@@ -3894,13 +5877,6 @@ class MixBrowserWindow(QMainWindow):
             except OSError:
                 pass
         theater = palette_page.theater_combo.currentData()
-        palette_use_categories_enabled = (
-            palette_page.palette_use_categories_checkbox.isChecked()
-        )
-        if palette_use_categories_enabled != self._palette_use_categories_enabled:
-            self._set_palette_use_categories_preference(
-                palette_use_categories_enabled
-            )
         if (
             directory != self._palette_directory
             or theater != self._palette_theater
@@ -3911,12 +5887,12 @@ class MixBrowserWindow(QMainWindow):
             self._palette_library_rules = palette_library
             if directory is not None:
                 self._ensure_game_palette_catalog_snapshot(directory)
-            self._settings.setValue(
+            self._settings.set_preference(
                 "preview/paletteGameDirectory",
                 str(directory) if directory is not None else "",
             )
-            self._settings.setValue("preview/paletteTheater", theater)
-            self._settings.setValue(
+            self._settings.set_preference("preview/paletteTheater", theater)
+            self._settings.set_preference(
                 "preview/paletteLibrary",
                 _serialize_palette_library_setting(palette_library),
             )
@@ -3925,11 +5901,28 @@ class MixBrowserWindow(QMainWindow):
         ui_language = dialog.language_combo.currentData()
         if ui_language != self._ui_language:
             self._ui_language = ui_language
-            self._settings.setValue("ui/language", ui_language)
+            self._settings.set_preference("ui/language", ui_language)
 
-        self._settings.setValue(
+        generated_values: dict[str, object] = {}
+        for page in dialog.generated_preference_pages.values():
+            generated_values.update(page.values())
+        self._apply_generated_preferences(generated_values)
+
+        self._settings.set_preference(
             SHOW_BASIC_OPERATION_DIALOG_ONLY_ON_ISSUES_KEY,
             dialog.system_integration.operation_dialogs_only_on_issues_checkbox.isChecked(),
+        )
+
+        logging_enabled = dialog.logging.enabled_checkbox.isChecked()
+        logging_categories = {
+            category: item.checkState() == Qt.CheckState.Checked
+            for category, item in dialog.logging.category_items.items()
+        }
+        set_application_logging_preferences(
+            logging_enabled,
+            logging_categories,
+            settings=self._settings,
+            developer_mode=self._developer_tools_enabled,
         )
 
         if palette_page.has_pending_user_palette_deletions:
@@ -3969,6 +5962,196 @@ class MixBrowserWindow(QMainWindow):
                 )
 
         return True
+
+    def _apply_generated_preferences(
+        self,
+        values: dict[str, object],
+    ) -> None:
+        palette_use_categories = bool(
+            values.get(
+                "preview/paletteUseCategories",
+                self._palette_use_categories_enabled,
+            )
+        )
+        if palette_use_categories != self._palette_use_categories_enabled:
+            self._set_palette_use_categories_preference(palette_use_categories)
+
+        playback = (
+            str(
+                values.get(
+                    "preview/animationPlayback/mode",
+                    self._animation_playback_preferences["mode"],
+                )
+            ),
+            str(
+                values.get(
+                    "preview/animationPlayback/gameMode",
+                    self._animation_playback_preferences["game_mode"],
+                )
+            ),
+            int(
+                values.get(
+                    "preview/animationPlayback/speedLevel",
+                    self._animation_playback_preferences["speed_level"],
+                )
+            ),
+            int(
+                values.get(
+                    "preview/animationPlayback/customSpeedFps",
+                    self._animation_playback_preferences["custom_speed_fps"],
+                )
+            ),
+        )
+        current_playback = (
+            self._animation_playback_preferences["mode"],
+            self._animation_playback_preferences["game_mode"],
+            self._animation_playback_preferences["speed_level"],
+            self._animation_playback_preferences["custom_speed_fps"],
+        )
+        if playback != current_playback:
+            self._set_animation_playback_preferences(*playback)
+
+        fixed_interval = int(
+            values.get(
+                "preview/animationPlayback/fixedIntervalMs",
+                self._animation_fixed_interval_ms,
+            )
+        )
+        if fixed_interval != self._animation_fixed_interval_ms:
+            self._set_animation_fixed_interval_preference(fixed_interval)
+
+        loop_mode = normalize_animation_loop_mode(
+            values.get(
+                "preview/animationPlayback/loopMode",
+                self._animation_loop_mode,
+            )
+        )
+        if loop_mode != self._animation_loop_mode:
+            self._set_animation_loop_mode_preference(loop_mode)
+
+        loop_enabled = bool(
+            values.get(
+                "preview/animationPlayback/loopEnabled",
+                self._animation_loop_enabled,
+            )
+        )
+        if loop_enabled != self._animation_loop_enabled:
+            self._set_animation_loop_enabled_preference(loop_enabled)
+
+        background_mode = str(
+            values.get("preview/background/mode", self._preview_background_mode)
+        )
+        background_color = str(
+            values.get(
+                "preview/background/customColor",
+                self._preview_background_color,
+            )
+        )
+        if (background_mode, background_color) != (
+            self._preview_background_mode,
+            self._preview_background_color,
+        ):
+            self._set_preview_background_preference(
+                background_mode,
+                background_color,
+            )
+
+        shadow_color = str(
+            values.get("preview/shpShadowColor", self._preview_shp_shadow_color)
+        )
+        if shadow_color != self._preview_shp_shadow_color:
+            self._set_preview_shp_shadow_color(shadow_color)
+
+        boundaries = bool(
+            values.get(
+                "preview/showAssetBoundaries",
+                self._preview_asset_boundaries_visible,
+            )
+        )
+        if boundaries != self._preview_asset_boundaries_visible:
+            self._set_preview_asset_boundaries_visible(boundaries)
+
+        transparent_index = bool(
+            values.get(
+                "preview/transparentIndexIsTransparent",
+                self._preview_transparent_index_is_transparent,
+            )
+        )
+        if transparent_index != self._preview_transparent_index_is_transparent:
+            self._set_preview_transparent_index_is_transparent(transparent_index)
+
+        exclude_empty_shp_frames = bool(
+            values.get(
+                "preview/excludeEmptySHPFrames",
+                self._preview_exclude_empty_shp_frames,
+            )
+        )
+        if exclude_empty_shp_frames != self._preview_exclude_empty_shp_frames:
+            self._set_preview_exclude_empty_shp_frames(
+                exclude_empty_shp_frames
+            )
+
+        segment_wheel_disabled = bool(
+            values.get(
+                SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY,
+                self._shp_segment_dropdown_wheel_disabled,
+            )
+        )
+        if segment_wheel_disabled != self._shp_segment_dropdown_wheel_disabled:
+            self._set_shp_segment_dropdown_wheel_disabled(
+                segment_wheel_disabled
+            )
+
+        presets_exempt = bool(
+            values.get(
+                SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY,
+                self._shp_segment_presets_exempt_from_multi_select,
+            )
+        )
+        if presets_exempt != self._shp_segment_presets_exempt_from_multi_select:
+            self._set_shp_segment_presets_exempt_from_multi_select(
+                presets_exempt
+            )
+
+        voxel_mode = str(values.get("preview/voxelViewMode", self._voxel_view_mode))
+        if voxel_mode != self._voxel_view_mode:
+            self._set_voxel_view_mode_preference(voxel_mode)
+
+        exact_name = bool(
+            values.get(
+                "browser/searchStopOnExactNameMatch",
+                False,
+            )
+        )
+        stored_exact_name = self._settings.value(
+            "browser/searchStopOnExactNameMatch",
+            self._settings.value(
+                "browser/searchStopOnExactNameSuffix",
+                False,
+                type=bool,
+            ),
+            type=bool,
+        )
+        if exact_name != stored_exact_name:
+            self._settings.set_preference(
+                "browser/searchStopOnExactNameMatch",
+                exact_name,
+            )
+            for search_dialog in self._search_dialogs:
+                if is_qobject_valid(search_dialog):
+                    search_dialog.set_stop_on_exact_name_match(exact_name)
+
+        for key, value in values.items():
+            definition = self._settings.registry.get(key)
+            if definition is None or definition.editor == "custom":
+                continue
+            current_value = self._settings.value(
+                key,
+                definition.default,
+                type=definition.value_type,
+            )
+            if current_value != value:
+                self._settings.set_preference(key, value)
 
     def _open_container_default_sample(
         self,
@@ -4120,29 +6303,361 @@ class MixBrowserWindow(QMainWindow):
                 )
             )
         )
-        self._settings.setValue(
+        self._settings.set_state(
             "browser/visibleTypeFiltersV2",
             json.dumps([key for key in type_order if key in selected]),
         )
         for page in tuple(self._pages_by_path.values()):
             page.entry_table.set_visible_type_filters(selected)
+        for dialog in tuple(self._search_dialogs):
+            dialog.set_visible_type_filters(selected)
 
     def _set_auto_play_preference(self, preference: str, enabled: bool) -> None:
         self._auto_play_preferences[preference] = enabled
-        self._settings.setValue(f"preview/autoPlay/{preference}", enabled)
+        self._settings.set_preference(
+            f"preview/autoPlay/{preference}",
+            enabled,
+        )
         for page in self._pages_by_path.values():
             self._apply_auto_play_preferences(page)
+
+    def _set_animation_playback_preferences(
+        self,
+        mode: str,
+        game_mode: str,
+        speed_level: int,
+        custom_speed_fps: int,
+    ) -> None:
+        mode, game_mode, speed_level, custom_speed_fps = (
+            normalize_animation_playback_preferences(
+                mode,
+                game_mode,
+                speed_level,
+                custom_speed_fps,
+            )
+        )
+        preferences = {
+            "mode": mode,
+            "game_mode": game_mode,
+            "speed_level": speed_level,
+            "custom_speed_fps": custom_speed_fps,
+        }
+        if preferences == self._animation_playback_preferences:
+            return
+        self._animation_playback_preferences = preferences
+        self._settings.set_preference("preview/animationPlayback/mode", mode)
+        self._settings.set_preference(
+            "preview/animationPlayback/gameMode",
+            game_mode,
+        )
+        self._settings.set_preference(
+            "preview/animationPlayback/speedLevel",
+            speed_level,
+        )
+        self._settings.set_preference(
+            "preview/animationPlayback/customSpeedFps",
+            custom_speed_fps,
+        )
+        for page in self._pages_by_path.values():
+            self._apply_animation_playback_preferences(page)
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_animation_playback_preferences(
+                mode,
+                game_mode,
+                speed_level,
+                custom_speed_fps,
+            )
+
+    def _set_animation_fixed_interval_preference(self, duration_ms: int) -> None:
+        duration_ms = min(
+            max(int(duration_ms), 1),
+            MAX_ANIMATION_FIXED_INTERVAL_MS,
+        )
+        if duration_ms == self._animation_fixed_interval_ms:
+            return
+        self._animation_fixed_interval_ms = duration_ms
+        self._settings.set_preference(
+            "preview/animationPlayback/fixedIntervalMs",
+            duration_ms,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_animation_fixed_interval_ms(duration_ms)
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_animation_fixed_interval_ms(duration_ms)
+
+    def _set_animation_loop_mode_preference(self, mode: str) -> None:
+        mode = normalize_animation_loop_mode(mode)
+        if mode == self._animation_loop_mode:
+            return
+        self._animation_loop_mode = mode
+        self._settings.set_preference(
+            "preview/animationPlayback/loopMode",
+            mode,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_animation_loop_mode(mode)
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_animation_loop_mode(mode)
+
+    def _set_animation_loop_enabled_preference(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._animation_loop_enabled:
+            return
+        self._animation_loop_enabled = enabled
+        self._settings.set_preference(
+            "preview/animationPlayback/loopEnabled",
+            enabled,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_animation_loop_enabled(enabled)
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_animation_loop_enabled(enabled)
+
+    # @arch mix-browser.game-config-version-change-handler handler | en: Refreshes version-specific preview metadata without decoding the asset again | zh: 刷新版本相关的预览元数据而不重新解码素材
+    def _set_game_config_version(
+        self,
+        page: MixArchivePage | DirectoryBrowserPage,
+        version: str,
+    ) -> None:
+        if version not in {"ra2", "yr"} or self.tabs.currentWidget() is not page:
+            return
+        result = page.preview_result
+        if result is None:
+            return
+        self._request_game_config_palette_update(
+            page,
+            page,
+            result,
+            version,
+        )
+
+    def _set_export_dialog_game_config_version(
+        self,
+        page: MixArchivePage | DirectoryBrowserPage,
+        dialog: ShpFrameExportDialog,
+        version: str,
+    ) -> None:  # @arch mix-browser.export-game-config-version-handler handler | en: Requests a version-specific metadata refresh for the SHP export preview | zh: 为 SHP 导出预览请求指定版本的元数据刷新
+        if version not in {"ra2", "yr"}:
+            return
+        result = dialog.preview_result
+        if result is None:
+            return
+        self._request_game_config_palette_update(
+            dialog,
+            page,
+            result,
+            version,
+        )
+
+    def _request_game_config_palette_update(
+        self,
+        target: MixArchivePage | DirectoryBrowserPage | ShpFrameExportDialog,
+        page: MixArchivePage | DirectoryBrowserPage,
+        base_result: EntryPreviewResult,
+        version: str,
+    ) -> None:  # @arch mix-browser.preview-game-config-palette-update service | en: Rebuilds palette and timing metadata for a selected game configuration | zh: 为选定游戏配置重建色盘与时序元数据
+        self._cancel_game_config_palette_update(target)
+        if (
+            self._palette_directory is None
+            or not base_result.is_shp
+            or version not in base_result.available_game_versions
+        ):
+            self._restore_game_config_palette_update(
+                target,
+                base_result,
+                show_failure=False,
+            )
+            return
+
+        if isinstance(target, (MixArchivePage, DirectoryBrowserPage)):
+            if target.preview_result is not base_result:
+                return
+        elif target.preview_result is not base_result:
+            return
+
+        entry = page.preview_entry
+        cancellation_event = Event()
+        if isinstance(page, MixArchivePage) and isinstance(entry, MixEntry):
+            future = self._task_executor.submit(
+                load_entry_palette_update,
+                base_result,
+                page.archive,
+                entry,
+                self._palette_directory,
+                palette_theater=self._palette_theater,
+                xcc_names_enabled=self._xcc_names_enabled,
+                community_names_enabled=self._community_names_enabled,
+                palette_library=self._palette_library_rules,
+                game_config_version=version,
+                palette_context=tuple(title for _, title in page.ancestors)
+                + (page.display_title,),
+                cancellation_event=cancellation_event,
+            )
+        elif (
+            isinstance(page, DirectoryBrowserPage)
+            and isinstance(entry, DirectoryEntry)
+        ):
+            palette_entry = MixEntry(
+                0,
+                0,
+                entry.size,
+                entry.path.name,
+                file_type=entry.file_type,
+            )
+            future = self._task_executor.submit(
+                load_path_palette_update,
+                base_result,
+                entry.path,
+                palette_entry,
+                self._palette_directory,
+                palette_theater=self._palette_theater,
+                xcc_names_enabled=self._xcc_names_enabled,
+                community_names_enabled=self._community_names_enabled,
+                palette_library=self._palette_library_rules,
+                game_config_version=version,
+                palette_context=tuple(title for _, title in page.ancestors)
+                + (page.display_title,),
+                cancellation_event=cancellation_event,
+            )
+        else:
+            self._restore_game_config_palette_update(
+                target,
+                base_result,
+                show_failure=False,
+            )
+            return
+
+        target_key = id(target)
+        self._next_preview_request_id += 1
+        request_id = self._next_preview_request_id
+        self._game_config_update_request_ids[target_key] = request_id
+        self._game_config_update_cancellations[target_key] = cancellation_event
+        self._game_config_update_futures[target_key] = future
+        future.add_done_callback(
+            lambda completed,
+            update_target=target,
+            original_result=base_result,
+            requested_version=version,
+            pending_id=request_id: self._forward_game_config_palette_update(
+                update_target,
+                original_result,
+                requested_version,
+                pending_id,
+                completed,
+            )
+        )
+
+    def _cancel_game_config_palette_update(self, target: object) -> None:
+        target_key = id(target)
+        self._game_config_update_request_ids.pop(target_key, None)
+        cancellation_event = self._game_config_update_cancellations.pop(
+            target_key,
+            None,
+        )
+        if cancellation_event is not None:
+            cancellation_event.set()
+        future = self._game_config_update_futures.pop(target_key, None)
+        if future is not None:
+            future.cancel()
+
+    def _restore_game_config_palette_update(
+        self,
+        target: MixArchivePage | DirectoryBrowserPage | ShpFrameExportDialog,
+        result: EntryPreviewResult,
+        *,
+        show_failure: bool,
+    ) -> None:
+        if isinstance(target, (MixArchivePage, DirectoryBrowserPage)):
+            if target.preview_result is not result:
+                return
+            restored = target.preview.restore_game_config_version(result)
+            if restored and show_failure:
+                target.preview.show_palette_lookup_failure()
+                target.preview_state_changed.emit()
+            return
+        target.restore_game_config_result(
+            result,
+            show_failure=show_failure,
+        )
+
+    def _forward_game_config_palette_update(
+        self,
+        target: MixArchivePage | DirectoryBrowserPage | ShpFrameExportDialog,
+        base_result: EntryPreviewResult,
+        version: str,
+        request_id: int,
+        future: Future[EntryPreviewResult],
+    ) -> None:  # @arch mix-browser.game-config-palette-update-adapter adapter | en: Delivers background configuration results to the UI thread | zh: 将后台配置更新结果送回界面线程
+        try:
+            result = future.result()
+        except CancelledError:
+            result = None
+            error = "cancelled"
+        except Exception:
+            result = None
+            error = "read-failed"
+        else:
+            error = ""
+        try:
+            self._preview_signals.game_config_completed.emit(
+                target,
+                base_result,
+                result,
+                version,
+                error,
+                request_id,
+            )
+        except RuntimeError:
+            return
+
+    @Slot(object, object, object, str, str, int)
+    def _on_game_config_palette_update_completed(
+        self,
+        target: object,
+        base_result: object,
+        result: object,
+        version: str,
+        error: str,
+        request_id: int,
+    ) -> None:  # @arch mix-browser.preview-game-config-update-completion handler | en: Applies the latest game configuration metadata to its preview target | zh: 将最新游戏配置元数据应用到对应预览目标
+        target_key = id(target)
+        if self._game_config_update_request_ids.get(target_key) != request_id:
+            return
+        self._game_config_update_request_ids.pop(target_key, None)
+        self._game_config_update_cancellations.pop(target_key, None)
+        self._game_config_update_futures.pop(target_key, None)
+        if not is_qobject_valid(target) or not isinstance(
+            base_result,
+            EntryPreviewResult,
+        ):
+            return
+        if error or not isinstance(result, EntryPreviewResult):
+            self._restore_game_config_palette_update(
+                target,
+                base_result,
+                show_failure=error != "cancelled",
+            )
+            return
+        if result.animation_game_version != version:
+            self._restore_game_config_palette_update(
+                target,
+                base_result,
+                show_failure=True,
+            )
+            return
+        if isinstance(target, (MixArchivePage, DirectoryBrowserPage)):
+            target.update_preview_palette_result(base_result, result)
+            return
+        target.update_game_config_result(base_result, result)
 
     def _set_palette_use_categories_preference(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if enabled == self._palette_use_categories_enabled:
             return
         self._palette_use_categories_enabled = enabled
-        self._settings.setValue("preview/paletteUseCategories", enabled)
+        self._settings.set_preference("preview/paletteUseCategories", enabled)
         for page in self._pages_by_path.values():
             page.preview.set_palette_use_categories_enabled(enabled)
-        if self._prepared_entry_preview is not None:
-            self._prepared_entry_preview.set_palette_use_categories_enabled(enabled)
 
     def _set_voxel_view_mode_preference(self, mode: str) -> None:
         if mode not in {"oblique", "free-rotation"}:
@@ -4150,9 +6665,7 @@ class MixBrowserWindow(QMainWindow):
         if mode == self._voxel_view_mode:
             return
         self._voxel_view_mode = mode
-        self._settings.setValue("preview/voxelViewMode", mode)
-        if self._prepared_entry_preview is not None:
-            self._prepared_entry_preview.set_voxel_view_mode(mode)
+        self._settings.set_preference("preview/voxelViewMode", mode)
         for page in self._pages_by_path.values():
             page.preview.set_voxel_view_mode(mode)
 
@@ -4164,24 +6677,44 @@ class MixBrowserWindow(QMainWindow):
             return
         self._preview_background_mode = mode
         self._preview_background_color = color.name(QColor.NameFormat.HexRgb)
-        self._settings.setValue("preview/background/mode", mode)
-        self._settings.setValue(
-            "preview/background/customColor",
+        self._settings.set_preference("preview/background/mode", mode)
+        self._settings.set_preference(
+            PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY,
             self._preview_background_color,
         )
         for page in self._pages_by_path.values():
             self._apply_preview_background(page)
 
+    def _set_preview_background_custom_color(self, custom_color: str) -> None:
+        color = QColor(custom_color)
+        if not color.isValid():
+            return
+        self._preview_background_color = color.name(QColor.NameFormat.HexRgb)
+        self._settings.set_preference(
+            PREVIEW_BACKGROUND_CUSTOM_COLOR_KEY,
+            self._preview_background_color,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_preview_background(
+                self._preview_background_mode,
+                self._preview_background_color,
+            )
+
+    def _set_preview_shp_shadow_color(self, color: str) -> None:
+        normalized = normalize_shp_shadow_color(color)
+        if normalized is None:
+            return
+        self._preview_shp_shadow_color = normalized
+        self._settings.set_preference("preview/shpShadowColor", normalized)
+        for page in self._pages_by_path.values():
+            page.preview.set_shp_shadow_color(normalized)
+
     def _set_preview_asset_boundaries_visible(self, visible: bool) -> None:
         self._preview_asset_boundaries_visible = bool(visible)
-        self._settings.setValue(
+        self._settings.set_preference(
             "preview/showAssetBoundaries",
             self._preview_asset_boundaries_visible,
         )
-        if self._prepared_entry_preview is not None:
-            self._prepared_entry_preview.set_asset_boundaries_visible(
-                self._preview_asset_boundaries_visible
-            )
         for page in self._pages_by_path.values():
             page.preview.set_asset_boundaries_visible(
                 self._preview_asset_boundaries_visible
@@ -4192,17 +6725,60 @@ class MixBrowserWindow(QMainWindow):
         transparent: bool,
     ) -> None:
         self._preview_transparent_index_is_transparent = bool(transparent)
-        self._settings.setValue(
+        self._settings.set_preference(
             "preview/transparentIndexIsTransparent",
             self._preview_transparent_index_is_transparent,
         )
-        if self._prepared_entry_preview is not None:
-            self._prepared_entry_preview.set_transparent_index_transparent(
-                self._preview_transparent_index_is_transparent
-            )
         for page in self._pages_by_path.values():
             page.preview.set_transparent_index_transparent(
                 self._preview_transparent_index_is_transparent
+            )
+
+    def _set_preview_exclude_empty_shp_frames(self, enabled: bool) -> None:
+        self._preview_exclude_empty_shp_frames = bool(enabled)
+        self._settings.set_preference(
+            "preview/excludeEmptySHPFrames",
+            self._preview_exclude_empty_shp_frames,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_exclude_empty_frames(
+                self._preview_exclude_empty_shp_frames
+            )
+
+    def _set_shp_segment_dropdown_wheel_disabled(
+        self,
+        disabled: bool,
+    ) -> None:
+        self._shp_segment_dropdown_wheel_disabled = bool(disabled)
+        self._settings.set_preference(
+            SHP_SEGMENTS_DISABLE_DROPDOWN_WHEEL_KEY,
+            self._shp_segment_dropdown_wheel_disabled,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_shp_segment_dropdown_wheel_disabled(
+                self._shp_segment_dropdown_wheel_disabled
+            )
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_shp_segment_dropdown_wheel_disabled(
+                self._shp_segment_dropdown_wheel_disabled
+            )
+
+    def _set_shp_segment_presets_exempt_from_multi_select(
+        self,
+        enabled: bool,
+    ) -> None:
+        self._shp_segment_presets_exempt_from_multi_select = bool(enabled)
+        self._settings.set_preference(
+            SHP_SEGMENTS_PRESETS_EXEMPT_FROM_MULTI_SELECT_KEY,
+            self._shp_segment_presets_exempt_from_multi_select,
+        )
+        for page in self._pages_by_path.values():
+            page.preview.set_shp_segment_presets_exempt_from_multi_select(
+                self._shp_segment_presets_exempt_from_multi_select
+            )
+        for dialog in self._shp_frame_export_dialogs.values():
+            dialog.set_shp_segment_presets_exempt_from_multi_select(
+                self._shp_segment_presets_exempt_from_multi_select
             )
 
     def _sync_workspace_actions(self, *_args) -> None:
@@ -4418,7 +6994,7 @@ class MixBrowserWindow(QMainWindow):
         if self.tabs.currentWidget() is not page:
             self.tabs.setCurrentWidget(page)
         self._sync_workspace_actions()
-        menu = QMenu(self)
+        menu = RoundedMenu(parent=self)
         menu.setSeparatorsCollapsible(False)
         selected = self._selected_entries(page)
         if selected:
@@ -5794,6 +8370,28 @@ class MixBrowserWindow(QMainWindow):
     ) -> None:
         page.preview.set_auto_play_preferences(**self._auto_play_preferences)
 
+    def _apply_animation_playback_to_preview(
+        self,
+        preview: EntryPreviewPane,
+    ) -> None:
+        preview.set_animation_playback_preferences(
+            self._animation_playback_preferences["mode"],
+            self._animation_playback_preferences["game_mode"],
+            self._animation_playback_preferences["speed_level"],
+            self._animation_playback_preferences["custom_speed_fps"],
+        )
+        preview.set_animation_fixed_interval_ms(
+            self._animation_fixed_interval_ms
+        )
+        preview.set_animation_loop_mode(self._animation_loop_mode)
+        preview.set_animation_loop_enabled(self._animation_loop_enabled)
+
+    def _apply_animation_playback_preferences(
+        self,
+        page: MixArchivePage | DirectoryBrowserPage,
+    ) -> None:
+        self._apply_animation_playback_to_preview(page.preview)
+
     def _apply_preview_background(
         self,
         page: MixArchivePage | DirectoryBrowserPage,
@@ -5802,6 +8400,12 @@ class MixBrowserWindow(QMainWindow):
             self._preview_background_mode,
             self._preview_background_color,
         )
+
+    def _apply_preview_shp_shadow_color(
+        self,
+        page: MixArchivePage | DirectoryBrowserPage,
+    ) -> None:
+        page.preview.set_shp_shadow_color(self._preview_shp_shadow_color)
 
     def _apply_preview_asset_boundaries_visibility(
         self,
@@ -5834,65 +8438,31 @@ class MixBrowserWindow(QMainWindow):
         layout.addWidget(self._dismiss_modified_file_button)
         self._modified_file_banner.hide()
 
-    def _create_split_status_bar(self) -> None:
-        self._status_left = QLabel(self)
-        self._status_left.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-
-        self._status_document = QLabel(self.tr("Select an entry"), self)
-        self._status_document.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Preferred,
+    def _configure_application_status_bar(self) -> None:
+        status_bar = self.statusBar()
+        status_bar.setObjectName("applicationStatusBar")
+        status_bar.setContentsMargins(0, 0, 0, 0)
+        status_bar.setSizeGripEnabled(False)
+        status_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        status_bar.setAutoFillBackground(True)
+        self._status_message_active = False
+        status_bar.hide()
+        status_bar.messageChanged.connect(
+            self._on_application_status_message_changed
         )
 
-        right_status = QWidget(self)
-        right_layout = QHBoxLayout(right_status)
-        right_layout.setContentsMargins(0, 0, 4, 0)
-        right_layout.setSpacing(6)
-        divider = QFrame(right_status)
-        divider.setFrameShape(QFrame.Shape.VLine)
-        divider.setFrameShadow(QFrame.Shadow.Sunken)
-        right_layout.addWidget(divider)
-        right_layout.addWidget(self._status_document, 1)
+    def _on_application_status_message_changed(self, message: str) -> None:
+        self._status_message_active = bool(message)
+        self.statusBar().setVisible(self._status_message_active)
+        self._sync_active_status()
 
-        self._status_encoding_label = QLabel(self.tr("Encoding"), right_status)
-        right_layout.addWidget(self._status_encoding_label)
-        self._status_encoding = QComboBox(right_status)
-        for label, encoding in (
-            ("ANSI", "ansi"),
-            ("UTF-8", "utf-8"),
-            ("UTF-16 LE", "utf-16-le"),
-            ("UTF-16 BE", "utf-16-be"),
-            ("Windows-1252", "cp1252"),
-            ("GBK", "gbk"),
-            ("Shift-JIS", "cp932"),
-            ("ISO-8859-1", "latin-1"),
-        ):
-            self._status_encoding.addItem(label, encoding)
-        self._status_encoding.setCurrentIndex(0)
-        self._status_encoding.setFixedWidth(145)
-        self._status_encoding_label.hide()
-        self._status_encoding.hide()
-        self._status_encoding.currentIndexChanged.connect(self._on_status_encoding_changed)
-        right_layout.addWidget(self._status_encoding)
-
-        self._status_splitter = QSplitter(Qt.Orientation.Horizontal, self.statusBar())
-        self._status_splitter.setObjectName("SplitArchiveStatusBar")
-        self._status_splitter.setHandleWidth(0)
-        self._status_splitter.setChildrenCollapsible(False)
-        self._status_splitter.addWidget(self._status_left)
-        self._status_splitter.addWidget(right_status)
-        self._status_splitter.setStretchFactor(0, 3)
-        self._status_splitter.setStretchFactor(1, 2)
-        self._status_splitter.setSizes([640, 384])
-        self.statusBar().addWidget(self._status_splitter, 1)
-        self.statusBar().messageChanged.connect(
-            lambda *_args: QTimer.singleShot(0, self._sync_status_splitter)
-        )
-
-    def _on_status_encoding_changed(self, index: int) -> None:
-        page = self.tabs.currentWidget()
-        encoding = self._status_encoding.itemData(index)
-        if isinstance(page, (MixArchivePage, DirectoryBrowserPage)) and isinstance(encoding, str):
+    def _on_status_encoding_changed(
+        self,
+        page: MixArchivePage | DirectoryBrowserPage,
+        index: int,
+    ) -> None:
+        encoding = page.status_regions.encoding_combo.itemData(index)
+        if isinstance(encoding, str):
             page.set_preview_encoding(encoding)
 
     def _choose_archives(self) -> None:
@@ -6310,41 +8880,26 @@ class MixBrowserWindow(QMainWindow):
     def _open_game_directory(self) -> None:
         directory = self._palette_directory
         if directory is None or not directory.is_dir():
-            self._open_preferences("palette")
-            directory = self._palette_directory
+            self._open_preferences(
+                "palette",
+                after_close=self._open_configured_game_directory,
+            )
+            return
+        self._open_directory(directory)
+
+    def _open_configured_game_directory(self) -> None:
+        directory = self._palette_directory
         if directory is not None and directory.is_dir():
             self._open_directory(directory)
 
     def _open_recursive_search(self) -> None:
-        page = self.tabs.currentWidget()
-        if not isinstance(page, (MixArchivePage, DirectoryBrowserPage)):
+        root = self._active_recursive_search_root()
+        if root is None:
             return
-        developer_tools = self._developer_tools_enabled
-        while page.ancestors:
-            root_page = self._pages_by_path.get(page.ancestors[0][0])
-            if not isinstance(root_page, (MixArchivePage, DirectoryBrowserPage)):
-                break
-            page = root_page
-
-        if isinstance(page, DirectoryBrowserPage):
-            root = SearchRoot(
-                directory=DirectoryPageLocation(
-                    page.directory,
-                    page.path_key,
-                    page.display_title,
-                    page.ancestors,
-                )
-            )
-        else:
-            root = SearchRoot(
-                archive=ArchivePageLocation(
-                    page.archive,
-                    page.path_key,
-                    page.display_title,
-                    page.location_text,
-                    page.ancestors,
-                )
-            )
+        developer_tools = (
+            self._developer_tools_enabled
+            and self._developer_fallback_palette_search_enabled
+        )
 
         dialog = SearchResultsDialog(
             root.label,
@@ -6352,11 +8907,30 @@ class MixBrowserWindow(QMainWindow):
             developer_tools_enabled=developer_tools,
             copy_action=self._copy_action,
             interaction_help=self._interaction_help,
+            visible_type_filters=self._visible_browser_type_filters,
+            stop_on_exact_name_match=self._settings.value(
+                "browser/searchStopOnExactNameMatch",
+                self._settings.value(
+                    "browser/searchStopOnExactNameSuffix",
+                    False,
+                    type=bool,
+                ),
+                type=bool,
+            ),
         )
         dialog.setModal(False)
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._search_dialogs.add(dialog)
+        dialog.visible_type_filters_changed.connect(
+            self._save_browser_type_filters
+        )
+        dialog.exact_name_stop_changed.connect(
+            lambda enabled: self._settings.set_preference(
+                "browser/searchStopOnExactNameMatch",
+                enabled,
+            )
+        )
         dialog.table.selectionModel().selectionChanged.connect(
             self._sync_workspace_actions
         )
@@ -6365,8 +8939,18 @@ class MixBrowserWindow(QMainWindow):
                 search_dialog
             )
         )
-        dialog.result_selected.connect(self._navigate_to_search_hit)
-        dialog.result_open_requested.connect(self._open_search_hit)
+        dialog.result_selected.connect(
+            lambda hit, search_dialog=dialog: self._navigate_to_search_hit(
+                search_dialog,
+                hit,
+            )
+        )
+        dialog.result_open_requested.connect(
+            lambda hit, search_dialog=dialog: self._open_search_hit(
+                search_dialog,
+                hit,
+            )
+        )
         dialog.copy_context_changed.connect(self._set_search_copy_context)
         dialog.result_drag_requested.connect(
             lambda hits, search_dialog=dialog: self._start_search_results_drag(
@@ -6379,15 +8963,23 @@ class MixBrowserWindow(QMainWindow):
                 search_dialog
             )
         )
-        dialog.search_requested.connect(
-            lambda query, regex, fallback_only, search_dialog=dialog, search_root=root: self._start_recursive_search(
-                search_dialog,
-                search_root,
+
+        def start_search(
+            query: str,
+            regular_expression: bool,
+            fallback_palette_only: bool,
+            stop_on_exact_name_match: bool,
+        ) -> None:
+            self._start_recursive_search(
+                dialog,
+                root,
                 query,
-                regex,
-                fallback_only,
+                regular_expression,
+                fallback_palette_only,
+                stop_on_exact_name_match,
             )
-        )
+
+        dialog.search_requested.connect(start_search)
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -6399,6 +8991,7 @@ class MixBrowserWindow(QMainWindow):
         query: str,
         regular_expression: bool,
         fallback_palette_only: bool,
+        stop_on_exact_name_match: bool,
     ) -> None:
         cancellation = TaskCancellationToken()
         progress = TaskProgressDialog(
@@ -6409,11 +9002,41 @@ class MixBrowserWindow(QMainWindow):
                 if fallback_palette_only
                 else self.tr('Searching recursively from {0}...').format(root.label)
             ),
+            toast_subject=self.tr("Search"),
             mode=ProgressMode.INDETERMINATE,
             cancel_callback=cancellation.cancel,
+            cancelable=True,
+            use_owner_overlay=False,
             parent=dialog,
         )
+        self._search_progress_dialogs[dialog] = progress
+        progress.hidden.connect(
+            lambda target=dialog, task=progress: self._clear_search_progress_dialog(
+                target,
+                task,
+            )
+        )
+        progress.helper_unavailable.connect(
+            lambda target=dialog, task=progress: self._clear_search_progress_dialog(
+                target,
+                task,
+            )
+        )
         progress.open()
+        pending_hits = SimpleQueue()
+        results_timer = QTimer(dialog)
+        results_timer.setInterval(300)
+        results_timer.timeout.connect(
+            lambda search_dialog=dialog, hit_queue=pending_hits: self._drain_recursive_search_results(
+                search_dialog,
+                hit_queue,
+            )
+        )
+        self._active_search_streams[dialog] = _SearchResultStream(
+            pending_hits,
+            results_timer,
+        )
+        results_timer.start()
         future = self._task_executor.submit(
             search_from_root,
             root,
@@ -6426,6 +9049,8 @@ class MixBrowserWindow(QMainWindow):
             palette_directory=self._palette_directory,
             palette_theater=self._palette_theater,
             palette_library=self._palette_library_rules,
+            stop_on_exact_name_match=stop_on_exact_name_match,
+            on_hits=pending_hits.put,
         )
         future.add_done_callback(
             lambda completed, search_dialog=dialog, task_dialog=progress: self._forward_recursive_search(
@@ -6456,6 +9081,22 @@ class MixBrowserWindow(QMainWindow):
         except RuntimeError:
             return
 
+    def _drain_recursive_search_results(
+        self,
+        dialog: SearchResultsDialog,
+        pending_hits: SimpleQueue,
+    ) -> None:
+        if not is_qobject_valid(dialog):
+            return
+        hits: list[SearchHit] = []
+        while True:
+            try:
+                hits.extend(pending_hits.get_nowait())
+            except Empty:
+                break
+        if hits:
+            dialog.append_search_hits(tuple(hits))
+
     @Slot(object, object, object, str)
     def _on_recursive_search_completed(
         self,
@@ -6464,23 +9105,103 @@ class MixBrowserWindow(QMainWindow):
         outcome: object,
         error: str,
     ) -> None:
-        if isinstance(progress, TaskProgressDialog):
-            progress.finish()
-        if not isinstance(dialog, SearchResultsDialog):
+        if isinstance(dialog, SearchResultsDialog):
+            stream = self._active_search_streams.pop(dialog, None)
+            if stream is not None:
+                if is_qobject_valid(stream.timer):
+                    stream.timer.stop()
+                if is_qobject_valid(dialog):
+                    self._drain_recursive_search_results(dialog, stream.hits)
+        if (
+            not isinstance(dialog, SearchResultsDialog)
+            or not is_qobject_valid(dialog)
+        ):
             return
+        if (
+            isinstance(progress, TaskProgressDialog)
+            and is_qobject_valid(progress)
+        ):
+            completion_message = self.tr("Completed.")
+            completion_kind = "success"
+            if error or not isinstance(outcome, SearchOutcome):
+                completion_message = self.tr("Failed.")
+                completion_kind = "error"
+            elif outcome.cancelled:
+                completion_message = self.tr("Cancelled.")
+                completion_kind = "info"
+            progress.finish(
+                completion_message,
+                completion_kind=completion_kind,
+            )
         if error or not isinstance(outcome, SearchOutcome):
             dialog.show_search_error(error or "The search could not be completed.")
             return
         dialog.show_outcome(outcome)
 
-    def _navigate_to_search_hit(self, hit: SearchHit) -> None:
-        self._show_search_hit(hit)
+    def _clear_search_progress_dialog(
+        self,
+        dialog: SearchResultsDialog,
+        progress: TaskProgressDialog,
+    ) -> None:
+        if self._search_progress_dialogs.get(dialog) is progress:
+            self._search_progress_dialogs.pop(dialog, None)
 
-    def _open_search_hit(self, hit: SearchHit) -> None:
-        self._show_search_hit(hit, open_result=True)
+    def _continue_search_hit_after_progress(
+        self,
+        dialog: SearchResultsDialog,
+    ) -> None:
+        pending = self._pending_search_hit_navigations.pop(dialog, None)
+        if pending is not None:
+            hit, open_result = pending
+            self._show_search_hit(hit, open_result=open_result)
+
+    def _queue_search_hit_navigation(
+        self,
+        dialog: SearchResultsDialog,
+        hit: SearchHit,
+        *,
+        open_result: bool,
+    ) -> None:
+        progress = self._search_progress_dialogs.get(dialog)
+        if progress is None:
+            self._show_search_hit(hit, open_result=open_result)
+            return
+
+        self._pending_search_hit_navigations[dialog] = (hit, open_result)
+        resume = lambda target=dialog: QTimer.singleShot(
+            0,
+            lambda: self._continue_search_hit_after_progress(target),
+        )
+        progress.hidden.connect(resume)
+        progress.helper_unavailable.connect(resume)
+        progress.finish(show_toast=False, dismiss_delay_ms=0)
+
+    def _navigate_to_search_hit(
+        self,
+        dialog: SearchResultsDialog,
+        hit: SearchHit,
+    ) -> None:
+        self._queue_search_hit_navigation(dialog, hit, open_result=False)
+
+    def _open_search_hit(
+        self,
+        dialog: SearchResultsDialog,
+        hit: SearchHit,
+    ) -> None:
+        self._queue_search_hit_navigation(dialog, hit, open_result=True)
 
     def _on_search_dialog_destroyed(self, dialog: SearchResultsDialog) -> None:
         self._search_dialogs.discard(dialog)
+        progress = self._search_progress_dialogs.pop(dialog, None)
+        if progress is not None and is_qobject_valid(progress):
+            progress.finish(show_toast=False, dismiss_delay_ms=0)
+        self._pending_search_hit_navigations.pop(dialog, None)
+        stream = self._active_search_streams.pop(dialog, None)
+        if stream is not None:
+            try:
+                stream.timer.stop()
+            except RuntimeError:
+                pass
         if self._search_copy_context is dialog:
             self._search_copy_context = None
         self._cancel_search_results_drag(dialog)
@@ -6713,12 +9434,90 @@ class MixBrowserWindow(QMainWindow):
             (),
         )
 
-    def _show_search_hit(self, hit: SearchHit, *, open_result: bool = False) -> None:
+    def _show_search_hit(
+        self,
+        hit: SearchHit,
+        *,
+        open_result: bool = False,
+        _preview_pages_ready: bool = False,
+    ) -> None:
+        if hit.physical_path is not None:
+            setup_key = ("path", str(hit.physical_path).casefold())
+        elif hit.archive_chain and hit.entry_id is not None:
+            setup_key = (
+                "archive-entry",
+                f"{hit.archive_chain[-1].key}:{hit.entry_id}",
+            )
+        else:
+            setup_key = ("search-result", hit.relative_path.casefold())
+
+        if not _preview_pages_ready:
+            pending_setup = self._pending_search_hit_setups.get(setup_key)
+            if pending_setup is not None:
+                _pending_hit, pending_open = pending_setup
+                self._pending_search_hit_setups[setup_key] = (
+                    hit,
+                    pending_open or open_result,
+                )
+                return
+
+            locations = (*hit.directory_chain, *hit.archive_chain)
+            if any(location.key not in self._pages_by_path for location in locations):
+                self._pending_search_hit_setups[setup_key] = (hit, open_result)
+
+                def prepare_pages() -> None:
+                    try:
+                        for location in hit.directory_chain:
+                            self._open_directory(
+                                location.path,
+                                ancestors=location.ancestors,
+                                _preview_creation_ready=True,
+                            )
+                        for location in hit.archive_chain:
+                            self._show_archive(
+                                location.archive,
+                                path_key=location.key,
+                                display_title=location.title,
+                                ancestors=location.ancestors,
+                                location_text=location.location_text,
+                                _preview_creation_ready=True,
+                            )
+                    except Exception:
+                        self._pending_search_hit_setups.pop(setup_key, None)
+                        raise
+
+                def resume_search_hit() -> None:
+                    pending = self._pending_search_hit_setups.pop(
+                        setup_key,
+                        None,
+                    )
+                    if pending is not None:
+                        pending_hit, pending_open = pending
+                        self._show_search_hit(
+                            pending_hit,
+                            open_result=pending_open,
+                            _preview_pages_ready=True,
+                        )
+
+                self._run_with_setup_progress(
+                    self.tr("Preparing Preview Area"),
+                    self.tr("Creating preview areas for the search result..."),
+                    self.tr("the preview areas"),
+                    prepare_pages,
+                    toast_subject=self.tr("Preview Area"),
+                    after=lambda _result: resume_search_hit(),
+                )
+                return
+
         self._pending_search_selections.clear()
         self._pending_search_opens.clear()
         if hit.physical_path is not None:
             for location in hit.directory_chain:
-                self._open_directory(location.path, ancestors=location.ancestors)
+                self._open_directory(
+                    location.path,
+                    ancestors=location.ancestors,
+                    _preview_creation_ready=_preview_pages_ready,
+                )
             parent = hit.physical_path.parent
             page_key = str(parent.resolve()).casefold()
             page = self._pages_by_path.get(page_key)
@@ -6736,7 +9535,11 @@ class MixBrowserWindow(QMainWindow):
             return
 
         for location in hit.directory_chain:
-            self._open_directory(location.path, ancestors=location.ancestors)
+            self._open_directory(
+                location.path,
+                ancestors=location.ancestors,
+                _preview_creation_ready=_preview_pages_ready,
+            )
         for location in hit.archive_chain:
             self._show_archive(
                 location.archive,
@@ -6744,6 +9547,7 @@ class MixBrowserWindow(QMainWindow):
                 display_title=location.title,
                 ancestors=location.ancestors,
                 location_text=location.location_text,
+                _preview_creation_ready=_preview_pages_ready,
             )
         if not hit.archive_chain or hit.entry_id is None:
             return
@@ -7437,18 +10241,24 @@ class MixBrowserWindow(QMainWindow):
         key: str,
         title: str,
         message: str,
+        *,
+        toast_subject: str,
     ) -> None:
         if key in self._open_progress_tasks:
             return
+        if not self._open_progress_tasks:
+            self._open_progress_failed = False
         self._open_progress_tasks[key] = (None, message)
         if self._open_progress_dialog is None:
             self._open_progress_dialog = TaskProgressDialog(
                 self._progress_controller,
                 title,
                 message,
+                toast_subject=toast_subject,
                 mode=ProgressMode.INDETERMINATE,
                 cancel_callback=lambda: None,
                 cancelable=False,
+                use_owner_overlay=False,
                 parent=self,
             )
             self._open_progress_dialog.show()
@@ -7460,16 +10270,35 @@ class MixBrowserWindow(QMainWindow):
         if current is not None:
             self._open_progress_tasks[key] = (future, current[1])
 
-    def _finish_open_progress(self, key: str, future: Future | None = None) -> None:
+    def _finish_open_progress(
+        self,
+        key: str,
+        future: Future | None = None,
+        *,
+        success: bool = True,
+    ) -> None:
         current = self._open_progress_tasks.get(key)
         if current is None or (future is not None and current[0] is not future):
             return
         self._open_progress_tasks.pop(key, None)
+        self._open_progress_failed = self._open_progress_failed or not success
         if not self._open_progress_tasks:
             dialog = self._open_progress_dialog
             self._open_progress_dialog = None
             if dialog is not None:
-                dialog.finish()
+                completion_kind = (
+                    "error" if self._open_progress_failed else "success"
+                )
+                completion_message = (
+                    self.tr("Failed.")
+                    if self._open_progress_failed
+                    else self.tr("Completed.")
+                )
+                dialog.finish(
+                    completion_message,
+                    completion_kind=completion_kind,
+                )
+            self._open_progress_failed = False
             return
         self._sync_open_progress_message()
 
@@ -7491,10 +10320,11 @@ class MixBrowserWindow(QMainWindow):
             task_key,
             self.tr("Opening Item"),
             self.tr('Opening {0} with the default application...').format(display_name),
+            toast_subject=self.tr("Item"),
         )
 
         def finish_open(opened: bool) -> None:
-            self._finish_open_progress(task_key)
+            self._finish_open_progress(task_key, success=opened)
             if not opened:
                 QMessageBox.warning(
                     self,
@@ -7622,6 +10452,7 @@ class MixBrowserWindow(QMainWindow):
         directory: Path,
         *,
         ancestors: tuple[tuple[str, str], ...] = (),
+        _preview_creation_ready: bool = False,
     ) -> None:
         try:
             normalized = directory.expanduser().resolve()
@@ -7640,29 +10471,81 @@ class MixBrowserWindow(QMainWindow):
             return
 
         title = normalized.name or str(normalized)
-        prepared_preview = self._take_prepared_entry_preview()
+        if not _preview_creation_ready:
+            self._run_with_setup_progress(
+                self.tr("Preparing Preview Area"),
+                self.tr("Creating the preview area for this tab..."),
+                self.tr("the preview area"),
+                lambda: self._open_directory(
+                    normalized,
+                    ancestors=ancestors,
+                    _preview_creation_ready=True,
+                ),
+                toast_subject=self.tr("Preview Area"),
+            )
+            return
+
         page = DirectoryBrowserPage(
             normalized,
             key,
             title,
             ancestors=ancestors,
             parent=self.tabs,
-            preview=prepared_preview,
             renderer_resources=self._voxel_renderer_resources,
             interaction_help=self._interaction_help,
             palette_use_categories_enabled=self._palette_use_categories_enabled,
             voxel_view_mode=self._voxel_view_mode,
+            progress_controller=self._progress_controller,
+            task_executor=self._task_executor,
+        )
+        page.status_regions.encoding_combo.currentIndexChanged.connect(
+            lambda index, target=page: self._on_status_encoding_changed(
+                target,
+                index,
+            )
         )
         self._configure_entry_type_filters(page.entry_table)
         self._apply_auto_play_preferences(page)
+        self._apply_animation_playback_preferences(page)
         self._apply_preview_background(page)
+        self._apply_preview_shp_shadow_color(page)
         self._apply_preview_asset_boundaries_visibility(page)
         self._apply_preview_transparent_index_preference(page)
+        page.preview.set_exclude_empty_frames(
+            self._preview_exclude_empty_shp_frames
+        )
+        page.preview.set_shp_segment_dropdown_wheel_disabled(
+            self._shp_segment_dropdown_wheel_disabled
+        )
+        page.preview.set_shp_segment_presets_exempt_from_multi_select(
+            self._shp_segment_presets_exempt_from_multi_select
+        )
         page.preview.auto_play_preference_changed.connect(
             self._set_auto_play_preference
         )
+        page.preview.animation_playback_preference_changed.connect(
+            self._set_animation_playback_preferences
+        )
+        page.preview.animation_fixed_interval_preference_changed.connect(
+            self._set_animation_fixed_interval_preference
+        )
+        page.preview.animation_loop_mode_preference_changed.connect(
+            self._set_animation_loop_mode_preference
+        )
+        page.preview.animation_loop_enabled_changed.connect(
+            self._set_animation_loop_enabled_preference
+        )
+        page.preview.game_config_version_changed.connect(
+            lambda version, target=page: self._set_game_config_version(
+                target,
+                version,
+            )
+        )
         page.preview.background_preference_changed.connect(
             self._set_preview_background_preference
+        )
+        page.preview.shp_shadow_color_preference_changed.connect(
+            self._set_preview_shp_shadow_color
         )
         page.preview.boundary_visibility_preference_changed.connect(
             self._set_preview_asset_boundaries_visible
@@ -7670,11 +10553,29 @@ class MixBrowserWindow(QMainWindow):
         page.preview.transparent_index_preference_changed.connect(
             self._set_preview_transparent_index_is_transparent
         )
+        page.preview.shp_empty_frame_filter_changed.connect(
+            self._set_preview_exclude_empty_shp_frames
+        )
+        page.preview.shp_segment_dropdown_wheel_preference_changed.connect(
+            self._set_shp_segment_dropdown_wheel_disabled
+        )
+        page.preview.shp_segment_presets_multi_select_preference_changed.connect(
+            self._set_shp_segment_presets_exempt_from_multi_select
+        )
         page.preview.palette_use_categories_preference_changed.connect(
             self._set_palette_use_categories_preference
         )
         page.preview.voxel_view_mode_preference_changed.connect(
             self._set_voxel_view_mode_preference
+        )
+        page.preview.shp_frame_export_requested.connect(
+            lambda target=page: self._open_shp_frame_export(target)
+        )
+        page.preview.hover_status_changed.connect(
+            lambda message, target=page: self._on_preview_hover_status_changed(
+                target,
+                message,
+            )
         )
         page.navigate_requested.connect(self._activate_page)
         page.preview_requested.connect(
@@ -7688,15 +10589,13 @@ class MixBrowserWindow(QMainWindow):
         page.drag_requested.connect(lambda target=page: self._start_table_drag(target))
         page.drag_cancelled.connect(lambda target=page: self._cancel_table_drag(target))
         page.table.selectionModel().selectionChanged.connect(self._sync_workspace_actions)
-        page.content_splitter.splitterMoved.connect(
-            lambda *_args: self._sync_status_splitter()
-        )
         self._pages_by_path[key] = page
         index = self.tabs.addTab(
             page,
-            system_icon_for_object(is_directory=True),
+            browser_entry_icon(is_directory=True),
             title,
         )
+        self._style_tab_close_button(index)
         self.tabs.setTabToolTip(index, page.location_text)
         self.tabs.setCurrentIndex(index)
         self._sync_breadcrumb_navigation()
@@ -7819,6 +10718,7 @@ class MixBrowserWindow(QMainWindow):
                 self.tr("Matching known MIX names in {0}...").format(
                     display_title or normalized_path.name
                 ),
+                toast_subject=self.tr("MIX Archive"),
             )
         future = self._task_executor.submit(
             self._archive_load_session.load,
@@ -7876,9 +10776,9 @@ class MixBrowserWindow(QMainWindow):
                         location_text=location_text,
                     )
             finally:
-                self._finish_open_progress(path_key)
+                self._finish_open_progress(path_key, success=True)
         else:
-            self._finish_open_progress(path_key)
+            self._finish_open_progress(path_key, success=False)
             location = display_title if is_nested_archive and display_title else str(path)
             QMessageBox.warning(self, self.tr("Unable to open MIX archive"), self.tr('{0}\n\n{1}').format(location, error))
             if path_key in self._unsaved_mix_roots:
@@ -7914,24 +10814,18 @@ class MixBrowserWindow(QMainWindow):
 
         page.community_download_button.setEnabled(False)
         self._community_database_size_request_pending = True
-        confirmation = QMessageBox(page)
-        confirmation.setIcon(QMessageBox.Icon.Question)
-        confirmation.setWindowTitle(self.tr("Confirm Community Database Download"))
-        confirmation.setText(
+        confirmation = YesNoQuestionDialog(
+            self.tr("Confirm Community Database Download"),
             self._community_name_database_download_confirmation_text(
                 page,
                 None,
                 checking_size=True,
-            )
+            ),
+            parent=page,
+            yes_text=self.tr("Yes"),
+            no_text=self.tr("No"),
         )
-        confirmation.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
-        yes_button = confirmation.button(QMessageBox.StandardButton.Yes)
-        if yes_button is not None:
-            yes_button.setEnabled(False)
-        confirmation.setWindowModality(Qt.WindowModality.WindowModal)
+        confirmation.yes_button.setEnabled(False)
         confirmation.finished.connect(
             lambda result, source_page=page, dialog=confirmation: self._on_community_name_database_download_confirmation_finished(
                 source_page,
@@ -7997,15 +10891,13 @@ class MixBrowserWindow(QMainWindow):
                 or not confirmation.isVisible()
             ):
                 return
-            confirmation.setText(
+            confirmation.set_message(
                 self._community_name_database_download_confirmation_text(
                     page,
                     size_bytes if isinstance(size_bytes, int) else None,
                 )
             )
-            yes_button = confirmation.button(QMessageBox.StandardButton.Yes)
-            if yes_button is not None:
-                yes_button.setEnabled(True)
+            confirmation.yes_button.setEnabled(True)
         except RuntimeError:
             return
 
@@ -8013,7 +10905,7 @@ class MixBrowserWindow(QMainWindow):
     def _on_community_name_database_download_confirmation_finished(
         self,
         page: MixNameSourcesPage,
-        confirmation: QMessageBox,
+        confirmation: YesNoQuestionDialog,
         result: int,
     ) -> None:
         if self._community_database_confirmation_box is confirmation:
@@ -8026,7 +10918,7 @@ class MixBrowserWindow(QMainWindow):
             return
         confirmation.deleteLater()
         if (
-            result == QMessageBox.StandardButton.Yes.value
+            result == QDialog.DialogCode.Accepted.value
             and not self._community_database_size_request_pending
         ):
             self._start_community_name_database_download(page)
@@ -8036,17 +10928,17 @@ class MixBrowserWindow(QMainWindow):
         page: MixNameSourcesPage,
         size_bytes: int | None,
     ) -> None:
-        answer = QMessageBox.question(
-            page,
+        confirmation = YesNoQuestionDialog(
             self.tr("Confirm Community Database Download"),
             self._community_name_database_download_confirmation_text(
                 page,
                 size_bytes,
             ),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            parent=page,
+            yes_text=self.tr("Yes"),
+            no_text=self.tr("No"),
         )
-        if answer == QMessageBox.StandardButton.Yes:
+        if confirmation.exec() == QDialog.DialogCode.Accepted:
             self._start_community_name_database_download(page)
 
     def _community_name_database_download_confirmation_text(
@@ -8082,6 +10974,7 @@ class MixBrowserWindow(QMainWindow):
             self._progress_controller,
             self.tr("Downloading Community Database"),
             self.tr("Downloading the CnCNet community MIX name database..."),
+            toast_subject=self.tr("Community Database"),
             mode=ProgressMode.INDETERMINATE,
             cancel_callback=cancellation.cancel,
             parent=page.window(),
@@ -8162,7 +11055,18 @@ class MixBrowserWindow(QMainWindow):
     ) -> None:
         if isinstance(progress, TaskProgressDialog):
             try:
-                progress.finish()
+                completion_message = self.tr("Completed.")
+                completion_kind = "success"
+                if error == "cancelled":
+                    completion_message = self.tr("Cancelled.")
+                    completion_kind = "info"
+                elif error or not isinstance(result, dict):
+                    completion_message = self.tr("Failed.")
+                    completion_kind = "error"
+                progress.finish(
+                    completion_message,
+                    completion_kind=completion_kind,
+                )
             except RuntimeError:
                 pass
         if not isinstance(page, MixNameSourcesPage):
@@ -8200,15 +11104,23 @@ class MixBrowserWindow(QMainWindow):
 
     def _start_palette_catalog_refresh(
         self,
-        dialog: PaletteSourcesPage,
+        dialog: PaletteSourcesPage | None,
+        *,
+        directory: Path | None = None,
+        overlay_handoff: WindowDimOverlayLease | None = None,
     ) -> None:
-        raw_directory = dialog.directory_edit.text().strip()
-        directory = Path(raw_directory).expanduser() if raw_directory else None
+        if directory is None and dialog is not None:
+            raw_directory = dialog.directory_edit.text().strip()
+            directory = (
+                Path(raw_directory).expanduser() if raw_directory else None
+            )
         if directory is None or not directory.is_dir():
+            if overlay_handoff is not None:
+                overlay_handoff.release()
             QMessageBox.warning(
-                dialog,
+                dialog or self,
                 self.tr("Invalid Game Directory"),
-                self.tr("Select an existing game directory before refreshing palette data."),
+                self.tr("Select an existing game directory before rebuilding the game index."),
             )
             return
         try:
@@ -8216,34 +11128,42 @@ class MixBrowserWindow(QMainWindow):
         except OSError:
             pass
 
-        dialog.refresh_palette_button.setEnabled(False)
-        cancellation = Event()
-        progress = TaskProgressDialog(
-            self._progress_controller,
-            self.tr("Refreshing Palette Data"),
-            self.tr('Scanning palettes and art rules in {0}...').format(directory),
-            mode=ProgressMode.INDETERMINATE,
-            cancel_callback=cancellation.set,
-            parent=dialog,
-        )
-        progress.show()
-        future = self._task_executor.submit(
-            refresh_game_palette_catalog,
-            directory,
-            cancellation_event=cancellation,
-        )
-        future.add_done_callback(
-            lambda completed, palette_dialog=dialog, task_dialog=progress, scanned_directory=directory: self._forward_palette_catalog_refresh(
-                palette_dialog,
-                task_dialog,
-                scanned_directory,
-                completed,
+        try:
+            if dialog is not None:
+                dialog.refresh_palette_button.setEnabled(False)
+            cancellation = Event()
+            progress = TaskProgressDialog(
+                self._progress_controller,
+                self.tr("Rebuilding Game Index"),
+                self.tr("Scanning game palettes and Rules/Art in {0}...").format(directory),
+                toast_subject=self.tr("Game Index"),
+                mode=ProgressMode.INDETERMINATE,
+                cancel_callback=cancellation.set,
+                overlay_handoff=overlay_handoff,
+                parent=dialog or self,
             )
-        )
+            progress.show()
+            overlay_handoff = None
+            future = self._task_executor.submit(
+                refresh_game_palette_catalog,
+                directory,
+                cancellation_event=cancellation,
+            )
+            future.add_done_callback(
+                lambda completed, palette_dialog=dialog, task_dialog=progress, scanned_directory=directory: self._forward_palette_catalog_refresh(
+                    palette_dialog,
+                    task_dialog,
+                    scanned_directory,
+                    completed,
+                )
+            )
+        finally:
+            if overlay_handoff is not None:
+                overlay_handoff.release()
 
     def _forward_palette_catalog_refresh(
         self,
-        dialog: PaletteSourcesPage,
+        dialog: PaletteSourcesPage | None,
         progress: TaskProgressDialog,
         directory: Path,
         future: Future,
@@ -8280,17 +11200,30 @@ class MixBrowserWindow(QMainWindow):
     ) -> None:
         if isinstance(progress, TaskProgressDialog):
             try:
-                progress.finish()
+                completion_message = self.tr("Completed.")
+                completion_kind = "success"
+                if error == "cancelled":
+                    completion_message = self.tr("Cancelled.")
+                    completion_kind = "info"
+                elif error or result is None:
+                    completion_message = self.tr("Failed.")
+                    completion_kind = "error"
+                progress.finish(
+                    completion_message,
+                    completion_kind=completion_kind,
+                )
             except RuntimeError:
                 pass
-        if not isinstance(dialog, PaletteSourcesPage):
-            return
-        try:
-            dialog.refresh_palette_button.setEnabled(
-                bool(dialog.directory_edit.text().strip())
-            )
-        except RuntimeError:
-            return
+        palette_dialog = (
+            dialog if isinstance(dialog, PaletteSourcesPage) else None
+        )
+        if palette_dialog is not None:
+            try:
+                palette_dialog.refresh_palette_button.setEnabled(
+                    bool(palette_dialog.directory_edit.text().strip())
+                )
+            except RuntimeError:
+                return
         if isinstance(directory, Path):
             preload_key = game_palette_catalog_directory_key(directory)
             self._palette_catalog_preloads.pop(preload_key, None)
@@ -8298,11 +11231,15 @@ class MixBrowserWindow(QMainWindow):
             return
         if error or result is None:
             QMessageBox.warning(
-                dialog,
+                palette_dialog or self,
                 self.tr("Palette Data Refresh Failed"),
                 error or self.tr("The palette data could not be refreshed."),
             )
             return
+        if isinstance(directory, Path):
+            self._palette_catalog_expired_declined.discard(
+                game_palette_catalog_directory_key(directory)
+            )
         if self._palette_directory is None:
             return
         if not isinstance(directory, Path):
@@ -8331,6 +11268,8 @@ class MixBrowserWindow(QMainWindow):
         if game_palette_catalog_is_ready_or_loading(directory):
             return
         key = game_palette_catalog_directory_key(directory)
+        if key in self._palette_catalog_expired_declined:
+            return
         existing = self._palette_catalog_preloads.get(key)
         if existing is not None:
             return
@@ -8338,14 +11277,35 @@ class MixBrowserWindow(QMainWindow):
         mark_game_palette_catalog_scheduled(directory)
         cancellation = Event()
         self._palette_catalog_cancellations[key] = cancellation
-        future = self._task_executor.submit(
-            load_game_palette_catalog_snapshot,
-            directory,
-            cancellation_event=cancellation,
-            scan_started=lambda scanned_directory=directory: self._palette_catalog_signals.scan_started.emit(
-                scanned_directory
-            ),
-        )
+
+        def notify_cache_check_completed() -> None:
+            try:
+                self._palette_catalog_signals.snapshot_cache_check_completed.emit(
+                    directory
+                )
+            except RuntimeError:
+                pass
+
+        def notify_loading_started() -> None:
+            try:
+                self._palette_catalog_signals.snapshot_loading_started.emit(
+                    directory
+                )
+            except RuntimeError:
+                pass
+
+        try:
+            future = self._task_executor.submit(
+                load_game_palette_catalog_snapshot,
+                directory,
+                cancellation_event=cancellation,
+                on_cache_check_completed=notify_cache_check_completed,
+                on_loading_started=notify_loading_started,
+            )
+        except Exception:
+            self._palette_catalog_cancellations.pop(key, None)
+            clear_game_palette_catalog_scheduled(directory)
+            raise
         self._palette_catalog_preloads[key] = future
         future.add_done_callback(
             lambda completed, scanned_directory=directory: self._forward_game_palette_catalog_snapshot(
@@ -8353,6 +11313,71 @@ class MixBrowserWindow(QMainWindow):
                 completed,
             )
         )
+
+    # @arch mix-browser.palette-catalog-check-progress-handler handler | en: Starts palette loading progress after the cached index passes its version check | zh: 缓存索引通过版本检查后启动色盘加载进度窗
+    def _on_palette_catalog_snapshot_cache_check_completed(
+        self,
+        directory: object,
+    ) -> None:
+        if not isinstance(directory, Path):
+            return
+        key = game_palette_catalog_directory_key(directory)
+        cancellation = self._palette_catalog_cancellations.get(key)
+        if cancellation is None or cancellation.is_set():
+            return
+        if key in self._palette_catalog_progress:
+            return
+        progress = TaskProgressDialog(
+            self._progress_controller,
+            self.tr("Loading Game Palette Data"),
+            self.tr("Loading palettes and art rules in {0}...").format(
+                directory
+            ),
+            toast_subject=self.tr("Game Palette Data"),
+            mode=ProgressMode.INDETERMINATE,
+            cancel_callback=cancellation.set,
+            parent=self,
+        )
+        progress.hidden.connect(
+            lambda task=progress, catalog_key=key: self._forget_palette_catalog_progress(
+                catalog_key,
+                task,
+            )
+        )
+        progress.helper_unavailable.connect(
+            lambda task=progress, catalog_key=key: self._forget_palette_catalog_progress(
+                catalog_key,
+                task,
+            )
+        )
+        self._palette_catalog_progress[key] = progress
+        progress.show()
+
+    @Slot(object)
+    def _on_palette_catalog_snapshot_loading_started(
+        self,
+        directory: object,
+    ) -> None:
+        if not isinstance(directory, Path):
+            return
+        key = game_palette_catalog_directory_key(directory)
+        progress = self._palette_catalog_progress.get(key)
+        if progress is None:
+            return
+        progress.set_title(self.tr("Loading Game Palette Data"))
+        progress.set_message(
+            self.tr("Loading palettes and art rules in {0}...").format(
+                directory
+            )
+        )
+
+    def _forget_palette_catalog_progress(
+        self,
+        key: str,
+        progress: TaskProgressDialog,
+    ) -> None:
+        if self._palette_catalog_progress.get(key) is progress:
+            self._palette_catalog_progress.pop(key, None)
 
     def _forward_game_palette_catalog_snapshot(
         self,
@@ -8364,6 +11389,9 @@ class MixBrowserWindow(QMainWindow):
         except CancelledError:
             result = None
             error = "cancelled"
+        except GamePaletteCatalogCacheExpiredError:
+            result = None
+            error = "cache_expired"
         except Exception as exc:
             result = None
             error = str(exc)
@@ -8378,27 +11406,6 @@ class MixBrowserWindow(QMainWindow):
         except RuntimeError:
             return
 
-    @Slot(object)
-    def _on_palette_catalog_scan_started(self, directory: object) -> None:
-        if not isinstance(directory, Path):
-            return
-        key = game_palette_catalog_directory_key(directory)
-        cancellation = self._palette_catalog_cancellations.get(key)
-        if cancellation is None or cancellation.is_set():
-            return
-        if key in self._palette_catalog_progress:
-            return
-        progress = TaskProgressDialog(
-            self._progress_controller,
-            self.tr("Scanning Game Palette Data"),
-            self.tr("Scanning palettes and art rules in {0}...").format(directory),
-            mode=ProgressMode.INDETERMINATE,
-            cancel_callback=cancellation.set,
-            parent=self,
-        )
-        self._palette_catalog_progress[key] = progress
-        progress.show()
-
     @Slot(object, object, str)
     def _on_palette_catalog_snapshot_completed(
         self,
@@ -8411,13 +11418,62 @@ class MixBrowserWindow(QMainWindow):
         key = game_palette_catalog_directory_key(directory)
         self._palette_catalog_preloads.pop(key, None)
         self._palette_catalog_cancellations.pop(key, None)
-        progress = self._palette_catalog_progress.pop(key, None)
+        progress = self._palette_catalog_progress.get(key)
         if progress is not None:
             try:
-                progress.finish()
+                completion_message = self.tr("Completed.")
+                completion_kind = "success"
+                if error == "cancelled":
+                    completion_message = self.tr("Cancelled.")
+                    completion_kind = "info"
+                elif error or result is None:
+                    completion_message = self.tr("Failed.")
+                    completion_kind = "error"
+                progress.finish(
+                    completion_message,
+                    completion_kind=completion_kind,
+                    show_toast=(
+                        error == "cancelled"
+                        or (not error and result is not None)
+                    ),
+                )
             except RuntimeError:
                 pass
         if error == "cancelled":
+            return
+        if error == "cache_expired":
+            confirmation = YesNoQuestionDialog(
+                self.tr("Game Index Cache Expired"),
+                self.tr(
+                    "The cached game index is outdated. Rebuild it now? "
+                    "Choosing No keeps the existing cache unchanged and "
+                    "attempts to use it read-only for this session."
+                ),
+                parent=self,
+                yes_text=self.tr("Yes"),
+                no_text=self.tr("No"),
+            )
+            overlay_handoff_box: list[WindowDimOverlayLease | None] = [None]
+            confirmation.yes_button.pressed.connect(
+                lambda box=overlay_handoff_box: box.__setitem__(
+                    0,
+                    self._progress_controller.acquire_overlay_handoff(self),
+                )
+            )
+            choice = confirmation.exec()
+            confirmation.deleteLater()
+            if choice == QDialog.DialogCode.Accepted.value:
+                self._start_palette_catalog_refresh(
+                    None,
+                    directory=directory,
+                    overlay_handoff=overlay_handoff_box[0],
+                )
+            else:
+                if overlay_handoff_box[0] is not None:
+                    overlay_handoff_box[0].release()
+                self._palette_catalog_expired_declined.add(key)
+                allow_game_palette_catalog_stale_read(directory)
+                self._refresh_current_preview()
             return
         if error or result is None:
             QMessageBox.warning(
@@ -8503,6 +11559,7 @@ class MixBrowserWindow(QMainWindow):
         display_title: str | None = None,
         ancestors: tuple[tuple[str, str], ...] = (),
         location_text: str | None = None,
+        _preview_creation_ready: bool = False,
     ) -> None:
         path_key = path_key or str(archive.path).casefold()
         existing = self._pages_by_path.get(path_key)
@@ -8518,7 +11575,27 @@ class MixBrowserWindow(QMainWindow):
 
         title = display_title or archive.path.name
         page_location = location_text or str(archive.path)
-        prepared_preview = self._take_prepared_entry_preview()
+        if not _preview_creation_ready:
+            message = self.tr("Creating the preview area for this tab...")
+            if self._open_progress_dialog is not None:
+                self._open_progress_dialog.set_message(message)
+            else:
+                self._run_with_setup_progress(
+                    self.tr("Preparing Preview Area"),
+                    message,
+                    self.tr("the preview area"),
+                    lambda: self._show_archive(
+                        archive,
+                        path_key=path_key,
+                        display_title=display_title,
+                        ancestors=ancestors,
+                        location_text=location_text,
+                        _preview_creation_ready=True,
+                    ),
+                    toast_subject=self.tr("Preview Area"),
+                )
+                return
+
         page = MixArchivePage(
             archive,
             path_key,
@@ -8526,22 +11603,61 @@ class MixBrowserWindow(QMainWindow):
             ancestors=ancestors,
             location_text=page_location,
             parent=self.tabs,
-            preview=prepared_preview,
             renderer_resources=self._voxel_renderer_resources,
             interaction_help=self._interaction_help,
             palette_use_categories_enabled=self._palette_use_categories_enabled,
             voxel_view_mode=self._voxel_view_mode,
+            progress_controller=self._progress_controller,
+            task_executor=self._task_executor,
+        )
+        page.status_regions.encoding_combo.currentIndexChanged.connect(
+            lambda index, target=page: self._on_status_encoding_changed(
+                target,
+                index,
+            )
         )
         self._configure_entry_type_filters(page.entry_table)
         self._apply_auto_play_preferences(page)
+        self._apply_animation_playback_preferences(page)
         self._apply_preview_background(page)
+        self._apply_preview_shp_shadow_color(page)
         self._apply_preview_asset_boundaries_visibility(page)
         self._apply_preview_transparent_index_preference(page)
+        page.preview.set_exclude_empty_frames(
+            self._preview_exclude_empty_shp_frames
+        )
+        page.preview.set_shp_segment_dropdown_wheel_disabled(
+            self._shp_segment_dropdown_wheel_disabled
+        )
+        page.preview.set_shp_segment_presets_exempt_from_multi_select(
+            self._shp_segment_presets_exempt_from_multi_select
+        )
         page.preview.auto_play_preference_changed.connect(
             self._set_auto_play_preference
         )
+        page.preview.animation_playback_preference_changed.connect(
+            self._set_animation_playback_preferences
+        )
+        page.preview.animation_fixed_interval_preference_changed.connect(
+            self._set_animation_fixed_interval_preference
+        )
+        page.preview.animation_loop_mode_preference_changed.connect(
+            self._set_animation_loop_mode_preference
+        )
+        page.preview.animation_loop_enabled_changed.connect(
+            self._set_animation_loop_enabled_preference
+        )
+        page.preview.game_config_version_changed.connect(
+            lambda version, target=page: self._set_game_config_version(
+                target,
+                version,
+            )
+        )
         page.preview.background_preference_changed.connect(
             self._set_preview_background_preference
+        )
+        page.preview.shp_shadow_color_preference_changed.connect(
+            self._set_preview_shp_shadow_color
         )
         page.preview.boundary_visibility_preference_changed.connect(
             self._set_preview_asset_boundaries_visible
@@ -8549,11 +11665,29 @@ class MixBrowserWindow(QMainWindow):
         page.preview.transparent_index_preference_changed.connect(
             self._set_preview_transparent_index_is_transparent
         )
+        page.preview.shp_empty_frame_filter_changed.connect(
+            self._set_preview_exclude_empty_shp_frames
+        )
+        page.preview.shp_segment_dropdown_wheel_preference_changed.connect(
+            self._set_shp_segment_dropdown_wheel_disabled
+        )
+        page.preview.shp_segment_presets_multi_select_preference_changed.connect(
+            self._set_shp_segment_presets_exempt_from_multi_select
+        )
         page.preview.palette_use_categories_preference_changed.connect(
             self._set_palette_use_categories_preference
         )
         page.preview.voxel_view_mode_preference_changed.connect(
             self._set_voxel_view_mode_preference
+        )
+        page.preview.shp_frame_export_requested.connect(
+            lambda target=page: self._open_shp_frame_export(target)
+        )
+        page.preview.hover_status_changed.connect(
+            lambda message, target=page: self._on_preview_hover_status_changed(
+                target,
+                message,
+            )
         )
         page.navigate_requested.connect(self._activate_page)
         page.preview_requested.connect(
@@ -8567,15 +11701,17 @@ class MixBrowserWindow(QMainWindow):
         page.drag_requested.connect(lambda target=page: self._start_table_drag(target))
         page.drag_cancelled.connect(lambda target=page: self._cancel_table_drag(target))
         page.table.selectionModel().selectionChanged.connect(self._sync_workspace_actions)
-        page.content_splitter.splitterMoved.connect(
-            lambda *_args: self._sync_status_splitter()
-        )
         self._pages_by_path[path_key] = page
         index = self.tabs.addTab(
             page,
-            system_icon_for_object(is_directory=False),
+            browser_entry_icon(
+                is_directory=False,
+                name=archive.path.name,
+                file_type="MIX",
+            ),
             title,
         )
+        self._style_tab_close_button(index)
         self.tabs.setTabToolTip(index, page.location_text)
         self._sync_empty_state()
         self.tabs.setCurrentIndex(index)
@@ -8593,6 +11729,7 @@ class MixBrowserWindow(QMainWindow):
             return
         if self.tabs.currentWidget() is not page:
             return
+        self._cancel_game_config_palette_update(page)
         self._cancel_entry_preview(path_key)
         if isinstance(page, MixArchivePage) and isinstance(entry, MixEntry):
             if not is_previewable_file(entry.name or "", entry.file_type):
@@ -8601,7 +11738,10 @@ class MixBrowserWindow(QMainWindow):
             loader = load_entry_preview
             source = page.archive
         elif isinstance(page, DirectoryBrowserPage) and isinstance(entry, DirectoryEntry):
-            if entry.is_directory or not is_previewable_file(entry.path.name):
+            if entry.is_directory or not is_previewable_file(
+                entry.path.name,
+                entry.file_type,
+            ):
                 page.clear_preview()
                 return
             loader = load_path_preview
@@ -8671,6 +11811,7 @@ class MixBrowserWindow(QMainWindow):
                 community_names_enabled=self._community_names_enabled,
                 palette_library=self._palette_library_rules,
                 include_game_palettes=self._palette_directory is None,
+                game_config_version=page.preview.game_config_version_preference(),
                 palette_context=palette_context,
                 cancellation_event=cancellation_event,
             )
@@ -8684,6 +11825,7 @@ class MixBrowserWindow(QMainWindow):
                 community_names_enabled=self._community_names_enabled,
                 palette_library=self._palette_library_rules,
                 include_game_palettes=self._palette_directory is None,
+                game_config_version=page.preview.game_config_version_preference(),
                 palette_context=palette_context,
                 cancellation_event=cancellation_event,
             )
@@ -8794,6 +11936,7 @@ class MixBrowserWindow(QMainWindow):
                     xcc_names_enabled=self._xcc_names_enabled,
                     community_names_enabled=self._community_names_enabled,
                     palette_library=self._palette_library_rules,
+                    game_config_version=page.preview.game_config_version_preference(),
                     cancellation_event=cancellation_event,
                     palette_context=tuple(title for _, title in page.ancestors)
                     + (page.display_title,),
@@ -8819,6 +11962,7 @@ class MixBrowserWindow(QMainWindow):
                     xcc_names_enabled=self._xcc_names_enabled,
                     community_names_enabled=self._community_names_enabled,
                     palette_library=self._palette_library_rules,
+                    game_config_version=page.preview.game_config_version_preference(),
                     cancellation_event=cancellation_event,
                     palette_context=tuple(title for _, title in page.ancestors)
                     + (page.display_title,),
@@ -8920,6 +12064,7 @@ class MixBrowserWindow(QMainWindow):
             nested_key,
             self.tr("Opening Nested MIX"),
             self.tr('Loading {0}...').format(title),
+            toast_subject=self.tr("Nested MIX"),
         )
         future = self._task_executor.submit(
             self._archive_load_session.load_nested,
@@ -8985,6 +12130,114 @@ class MixBrowserWindow(QMainWindow):
             lambda completed, pending_id=task_id: self._forward_progress_task(pending_id, completed)
         )
 
+    def _run_with_setup_progress(
+        self,
+        title: str,
+        message: str,
+        context: str,
+        operation: Callable[[], object],
+        *,
+        toast_subject: str,
+        after: Callable[[object], None] | None = None,
+        error_presenter: Callable[[Exception], None] | None = None,
+        show_toast: bool = True,
+    ) -> None:
+        def report_error(error: Exception) -> None:
+            self.statusBar().showMessage(
+                self.tr("Unable to prepare {0}: {1}").format(
+                    context,
+                    str(error),
+                ),
+                10000,
+            )
+
+        def report_failure(error: Exception) -> None:
+            if error_presenter is not None:
+                error_presenter(error)
+            else:
+                report_error(error)
+
+        if not self.isVisible():
+            try:
+                result = operation()
+            except Exception as exc:
+                report_failure(exc)
+            else:
+                if after is not None:
+                    after(result)
+            return
+
+        progress = TaskProgressDialog(
+            self._progress_controller,
+            title,
+            message,
+            toast_subject=toast_subject,
+            mode=ProgressMode.INDETERMINATE,
+            cancel_callback=lambda: None,
+            cancelable=False,
+            use_owner_overlay=False,
+            parent=self,
+        )
+        started = False
+
+        def run(wait_for_progress_close: bool) -> None:
+            nonlocal started
+            if started:
+                return
+            started = True
+            try:
+                result = operation()
+            except Exception as exc:
+                error = exc
+                result = None
+            else:
+                error = None
+
+            def complete() -> None:
+                if error is not None:
+                    report_failure(error)
+                elif after is not None:
+                    after(result)
+
+            if wait_for_progress_close:
+                if error is not None or after is not None:
+                    progress.hidden.connect(
+                        lambda: QTimer.singleShot(0, complete)
+                    )
+                completion_message = (
+                    self.tr("Failed.")
+                    if error is not None
+                    else self.tr("Completed.")
+                )
+                progress.finish(
+                    completion_message,
+                    completion_kind=(
+                        "error" if error is not None else "success"
+                    ),
+                    show_toast=show_toast,
+                )
+            else:
+                complete()
+                progress.deleteLater()
+
+        progress.shown.connect(lambda: run(True))
+        progress.helper_unavailable.connect(lambda: run(False))
+        progress.show()
+
+    def _progress_task_toast_subject(self, kind: str, display_name: str) -> str:
+        if kind in {"extract_archives", "extract_nested_containers"}:
+            return display_name
+        subjects = {
+            "extract": self.tr("Temporary File"),
+            "create_mix": self.tr("MIX Archive"),
+            "create_nested_mix": self.tr("Nested MIX Archive"),
+            "add": self.tr("Files"),
+            "directory": self.tr("Folder Items"),
+            "save": self.tr("MIX Archive"),
+            "shp_export": self.tr("SHP Frames"),
+        }
+        return subjects.get(kind, self.tr("MIX Archive"))
+
     def _start_progress_task(
         self,
         kind: str,
@@ -8993,6 +12246,7 @@ class MixBrowserWindow(QMainWindow):
         *,
         modified_path: str | None = None,
         total: int | None = None,
+        progress_owner: QWidget | None = None,
     ) -> tuple[int, _ExternalProgressTask]:
         self._next_progress_task_id += 1
         task_id = self._next_progress_task_id
@@ -9006,11 +12260,13 @@ class MixBrowserWindow(QMainWindow):
             "add": self.tr("Adding files"),
             "directory": self.tr("Updating folder items"),
             "save": self.tr("Saving MIX archive"),
+            "shp_export": self.tr("Exporting SHP frames"),
         }.get(kind, self.tr("Updating MIX archive"))
         dialog = TaskProgressDialog(
             self._progress_controller,
             title,
             message,
+            toast_subject=self._progress_task_toast_subject(kind, display_name),
             mode=(
                 ProgressMode.DETERMINATE
                 if total is not None
@@ -9018,6 +12274,7 @@ class MixBrowserWindow(QMainWindow):
             ),
             total=total,
             cancel_callback=lambda pending_id=task_id: self._cancel_progress_task(pending_id),
+            owner=progress_owner,
             parent=self,
         )
         task = _ExternalProgressTask(kind, display_name, dialog, cancellation, modified_path=modified_path)
@@ -9092,18 +12349,27 @@ class MixBrowserWindow(QMainWindow):
 
         if task.kind == "extract":
             if error == "cancelled":
-                task.dialog.finish()
+                task.dialog.finish(
+                    self.tr("Cancelled."),
+                    completion_kind="info",
+                )
                 self.statusBar().showMessage(self.tr("Temporary file creation cancelled."), 5000)
                 return
             if error or not isinstance(result, ExtractedEntry):
-                task.dialog.finish()
+                task.dialog.finish(
+                    self.tr("Failed."),
+                    completion_kind="error",
+                )
                 self.statusBar().showMessage(
                     self.tr('Could not create a temporary copy of {0}.').format(task.display_name),
                     8000,
                 )
                 return
             if task.cancellation.is_cancelled():
-                task.dialog.finish()
+                task.dialog.finish(
+                    self.tr("Cancelled."),
+                    completion_kind="info",
+                )
                 shutil.rmtree(result.path.parent, ignore_errors=True)
                 self.statusBar().showMessage(self.tr("Temporary file creation cancelled."), 5000)
                 return
@@ -9112,7 +12378,10 @@ class MixBrowserWindow(QMainWindow):
             except Exception:
                 opened = False
             finally:
-                task.dialog.finish()
+                task.dialog.finish(
+                    self.tr("Completed.") if opened else self.tr("Failed."),
+                    completion_kind="success" if opened else "error",
+                )
             if not opened:
                 shutil.rmtree(result.path.parent, ignore_errors=True)
                 self.statusBar().showMessage(
@@ -9133,7 +12402,49 @@ class MixBrowserWindow(QMainWindow):
             )
             return
 
-        task.dialog.finish()
+        completion_message = self.tr("Completed.")
+        completion_kind = "success"
+        if error == "cancelled" or (
+            isinstance(result, dict) and result.get("cancelled")
+        ):
+            completion_message = self.tr("Cancelled.")
+            completion_kind = "info"
+        elif error:
+            completion_message = self.tr("Failed.")
+            completion_kind = "error"
+        task.dialog.finish(
+            completion_message,
+            completion_kind=completion_kind,
+        )
+        if task.kind == "shp_export":
+            export_dialog = self._shp_frame_export_tasks.pop(task_id, None)
+            if export_dialog is not None and is_qobject_valid(export_dialog):
+                export_dialog.set_export_running(False)
+            if error == "cancelled" or (
+                isinstance(result, dict) and result.get("cancelled")
+            ):
+                self.statusBar().showMessage(
+                    self.tr(
+                        "SHP frame export cancelled; changes were rolled back."
+                    ),
+                    6000,
+                )
+                return
+            if error or not isinstance(result, dict):
+                QMessageBox.warning(
+                    self,
+                    self.tr("SHP Frame Export Failed"),
+                    str(result or self.tr("The SHP frames could not be exported.")),
+                )
+                return
+            self.statusBar().showMessage(
+                self.tr("Exported {0} SHP frame(s) to {1}.").format(
+                    result.get("completed_count", 0),
+                    result.get("output_directory", ""),
+                ),
+                10000,
+            )
+            return
         if task.kind in {"extract_archives", "extract_nested_containers"}:
             self._finish_extract_mix_archives_task(task, result, error)
             return
@@ -9691,6 +13002,56 @@ class MixBrowserWindow(QMainWindow):
         self._update_window_title()
         self._sync_workspace_actions()
 
+    def _style_tab_close_button(self, index: int) -> None:
+        close_slot = QWidget(self.tabs)
+        close_slot.setObjectName("browserTabCloseSlot")
+        close_slot.setFixedSize(21, 20)
+        close_layout = QHBoxLayout(close_slot)
+        close_layout.setContentsMargins(0, 1, 3, 1)
+        close_layout.setSpacing(0)
+
+        button = QToolButton(close_slot)
+        button.setObjectName("browserTabCloseButton")
+        button.setAutoRaise(True)
+        button.setProperty("flatButton", True)
+        button.setToolTip(self.tr("Close Tab"))
+        button.setAccessibleName(self.tr("Close Tab"))
+        close_icon = QIcon()
+        close_icon.addFile(
+            str(_TAB_CLOSE_ICON_DIR / "close.svg"),
+            QSize(12, 12),
+            QIcon.Mode.Normal,
+        )
+        close_icon.addFile(
+            str(_TAB_CLOSE_ICON_DIR / "close-hover.svg"),
+            QSize(12, 12),
+            QIcon.Mode.Active,
+        )
+        button.setIcon(close_icon)
+        button.setIconSize(QSize(12, 12))
+        button.setFixedSize(18, 18)
+        button.clicked.connect(
+            lambda _checked=False, slot=close_slot: self._close_tab_for_button(
+                slot
+            )
+        )
+        close_layout.addWidget(button)
+        self.tabs.tabBar().setTabButton(
+            index,
+            QTabBar.ButtonPosition.RightSide,
+            close_slot,
+        )
+
+    def _close_tab_for_button(self, close_slot: QWidget) -> None:
+        tab_bar = self.tabs.tabBar()
+        for index in range(self.tabs.count()):
+            if (
+                tab_bar.tabButton(index, QTabBar.ButtonPosition.RightSide)
+                is close_slot
+            ):
+                self._close_tab(index)
+                return
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._unsaved_mix_roots:
             message = QMessageBox(self)
@@ -9728,8 +13089,6 @@ class MixBrowserWindow(QMainWindow):
         self._preview_palette_base_results.clear()
         for page in self._pages_by_path.values():
             page.preview.shutdown()
-        if self._prepared_entry_preview is not None:
-            self._prepared_entry_preview.shutdown()
         self._remove_external_file_watches()
         super().closeEvent(event)
 
@@ -9747,7 +13106,7 @@ class MixBrowserWindow(QMainWindow):
         if not isinstance(target, (MixArchivePage, DirectoryBrowserPage)):
             return
 
-        menu = QMenu(self)
+        menu = RoundedMenu(parent=self)
         location = (
             target.directory
             if isinstance(target, DirectoryBrowserPage)
@@ -9843,6 +13202,7 @@ class MixBrowserWindow(QMainWindow):
         self.tabs.setVisible(has_pages)
 
     def _on_current_tab_changed(self, index: int) -> None:
+        self._preview_hover_status_by_page.clear()
         current_page = self.tabs.widget(index)
         for path_key, page in self._pages_by_path.items():
             if page is current_page:
@@ -9866,60 +13226,138 @@ class MixBrowserWindow(QMainWindow):
         page = self.tabs.currentWidget()
         encoding_visible = False
         if isinstance(page, (MixArchivePage, DirectoryBrowserPage)):
+            status_regions = page.status_regions
             count = page.entry_table.visible_row_count
-            self._status_left.setText(self.tr('{0:,} items').format(count))
-            self._status_document.setText(page.preview_status_text)
-            self._status_document.setToolTip(page.preview_status_text)
-            encoding_index = self._status_encoding.findData(page.preview_encoding)
+            status_regions.item_count_label.setText(
+                self.tr('{0:,} items').format(count)
+            )
+            preview_status = self._preview_hover_status_by_page.get(
+                page,
+                page.preview_status_text,
+            )
+            status_regions.preview_status_label.setText(preview_status)
+            status_regions.preview_status_label.setToolTip(
+                preview_status
+            )
+            encoding_combo = status_regions.encoding_combo
+            encoding_index = encoding_combo.findData(page.preview_encoding)
             encoding_visible = page.preview_encoding_enabled
-            self._status_encoding.setEnabled(encoding_visible)
-            self._status_encoding.setToolTip(
+            encoding_combo.setEnabled(encoding_visible)
+            encoding_combo.setToolTip(
                 self.tr("ANSI uses the system code page. Change the encoding if the text is not readable.")
             )
+            status_regions.encoding_label.setVisible(encoding_visible)
+            encoding_combo.setVisible(encoding_visible)
+            if encoding_index < 0:
+                encoding_index = 0
+            was_blocked = encoding_combo.blockSignals(True)
+            encoding_combo.setCurrentIndex(encoding_index)
+            encoding_combo.blockSignals(was_blocked)
+            status_regions.set_visible(not self._status_message_active)
         else:
-            self._status_left.clear()
-            self._status_document.setText(self.tr("Select an entry"))
-            self._status_document.setToolTip("")
-            self._status_encoding.setEnabled(False)
-            encoding_index = self._status_encoding.findData("ansi")
+            self.statusBar().setVisible(self._status_message_active)
 
-        self._status_encoding_label.setVisible(encoding_visible)
-        self._status_encoding.setVisible(encoding_visible)
-        if encoding_index < 0:
-            encoding_index = 0
-        was_blocked = self._status_encoding.blockSignals(True)
-        self._status_encoding.setCurrentIndex(encoding_index)
-        self._status_encoding.blockSignals(was_blocked)
-
-    def _sync_status_splitter(self) -> None:
-        status_width = self._status_splitter.width()
-        if status_width <= 1:
-            return
-        page = self.tabs.currentWidget()
-        if isinstance(page, (MixArchivePage, DirectoryBrowserPage)):
-            handle = page.content_splitter.handle(1)
-            status_origin = self._status_splitter.mapTo(self, QPoint(0, 0)).x()
-            content_boundary = handle.mapTo(self, QPoint(handle.width() // 2, 0)).x()
-            left_width = content_boundary - status_origin
+    def _on_preview_hover_status_changed(
+        self,
+        page: QWidget,
+        message: str,
+    ) -> None:
+        if message:
+            self._preview_hover_status_by_page[page] = message
         else:
-            left_width = round(status_width * 0.6)
-        left_width = max(1, min(status_width - 1, left_width))
-        self._status_splitter.setSizes([left_width, status_width - left_width])
+            self._preview_hover_status_by_page.pop(page, None)
+        if self.tabs.currentWidget() is page:
+            self._sync_active_status()
 
     def _update_window_title(self, _index: int = -1) -> None:
         page = self.tabs.currentWidget()
         self._search_action.setEnabled(isinstance(page, (MixArchivePage, DirectoryBrowserPage)))
-        if isinstance(page, (MixArchivePage, DirectoryBrowserPage)):
-            self.setWindowTitle(self.tr('{0} - {1}').format(page.display_title, APPLICATION_DISPLAY_NAME))
-        else:
-            self.setWindowTitle(APPLICATION_DISPLAY_NAME)
+        self.setWindowTitle(APPLICATION_DISPLAY_NAME)
+        self._refresh_window_title_label()
         self._sync_active_status()
-        QTimer.singleShot(0, self._sync_status_splitter)
+
+    def _refresh_window_title_label(self) -> None:
+        label = self._window_title_label
+        title = self.windowTitle()
+        label.setText(
+            label.fontMetrics().elidedText(
+                title,
+                Qt.TextElideMode.ElideRight,
+                max(1, label.width()),
+            )
+        )
+        label.setToolTip(title)
+        label.setAccessibleName(title)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_window_icon()
+        if (
+            not self._window_icon_screen_signal_connected
+            and self.windowHandle() is not None
+        ):
+            self.windowHandle().screenChanged.connect(
+                self._refresh_window_icon
+            )
+            self._window_icon_screen_signal_connected = True
+        self._apply_dwm_corner_preference()
+        self._update_window_control_state()
+
+    def _refresh_window_icon(self, *_args: object) -> None:
+        label = getattr(self, "_window_icon_label", None)
+        if label is None:
+            return
+        label.setPixmap(
+            self.windowIcon().pixmap(
+                QSize(16, 16),
+                self.devicePixelRatioF(),
+            )
+        )
+
+    def _apply_dwm_corner_preference(self) -> None:
+        if not self.isVisible():
+            return
+
+        self.setProperty("windowOverlayCornerRadius", 0)
+        # DWM owns the outer corners; unsupported systems keep a square edge.
+        if (
+            sys.platform == "win32"
+            and sys.getwindowsversion().build >= 22000
+        ):
+            corner_preference = wintypes.DWORD(_DWM_CORNER_ROUND)
+            try:
+                dwmapi = ctypes.WinDLL("dwmapi")
+                set_attribute = dwmapi.DwmSetWindowAttribute
+                set_attribute.argtypes = [
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                ]
+                set_attribute.restype = ctypes.c_long
+                result = set_attribute(
+                    wintypes.HWND(int(self.winId())),
+                    wintypes.DWORD(_DWM_WINDOW_CORNER_PREFERENCE),
+                    ctypes.byref(corner_preference),
+                    wintypes.DWORD(ctypes.sizeof(corner_preference)),
+                )
+            except (AttributeError, OSError):
+                return
+            if result == 0:
+                self.setProperty(
+                    "windowOverlayCornerRadius",
+                    _WINDOW_OVERLAY_CORNER_RADIUS,
+                )
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_window_control_state()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "_status_splitter"):
-            QTimer.singleShot(0, self._sync_status_splitter)
+        if hasattr(self, "_window_title_label"):
+            self._refresh_window_title_label()
 
     def _register_drop_targets(self, parent: QWidget) -> None:
         targets = [parent, *parent.findChildren(QWidget)]

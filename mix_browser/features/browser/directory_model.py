@@ -10,7 +10,7 @@ from mix_browser.features.browser.directory_listing import (
     load_directory_entries,
 )
 from mix_browser.features.browser.file_type_support import browser_entry_type_display
-from mix_browser.features.browser.system_icons import system_icon_for_object
+from mix_browser.features.browser.system_icons import browser_entry_icon
 from mix_browser.shared.table_sorting import (
     reorder_model_rows_preserving_indexes,
     stable_multi_sort,
@@ -18,9 +18,11 @@ from mix_browser.shared.table_sorting import (
 
 
 class DirectoryEntryTableModel(QAbstractTableModel):
-    HEADERS = tuple(
-        QT_TRANSLATE_NOOP("DirectoryEntryTableModel", label)
-        for label in ("Name", "Type", "Size", "Modified")
+    HEADERS = (
+        QT_TRANSLATE_NOOP("DirectoryEntryTableModel", "Name"),
+        QT_TRANSLATE_NOOP("DirectoryEntryTableModel", "Type"),
+        QT_TRANSLATE_NOOP("DirectoryEntryTableModel", "Size"),
+        QT_TRANSLATE_NOOP("DirectoryEntryTableModel", "Modified"),
     )
 
     def __init__(self, entries: tuple[DirectoryEntry, ...] = (), parent=None) -> None:
@@ -90,7 +92,11 @@ class DirectoryEntryTableModel(QAbstractTableModel):
             if column == 3:
                 return entry.modified
         if role == Qt.ItemDataRole.DecorationRole and column == 0:
-            return system_icon_for_object(is_directory=entry.is_directory)
+            return browser_entry_icon(
+                is_directory=entry.is_directory,
+                name=entry.path.name,
+                file_type=entry.file_type,
+            )
         if role == Qt.ItemDataRole.TextAlignmentRole and column == 2:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -122,11 +128,15 @@ class DirectoryEntryTableModel(QAbstractTableModel):
             for column, order in sort_keys
             if 0 <= column < len(self.HEADERS)
         )
-        entries = stable_multi_sort(
-            self._original_entries,
-            sort_keys,
-            self._sort_key,
-        )
+        # Keep directories in their own leading group, matching the file
+        # manager's type sorting behavior.  The requested sort order applies
+        # within each group and never moves a directory below a file.
+        directories = [entry for entry in self._original_entries if entry.is_directory]
+        files = [entry for entry in self._original_entries if not entry.is_directory]
+        entries = [
+            *stable_multi_sort(directories, sort_keys, self._sort_key),
+            *stable_multi_sort(files, sort_keys, self._sort_key),
+        ]
 
         reorder_model_rows_preserving_indexes(
             self,

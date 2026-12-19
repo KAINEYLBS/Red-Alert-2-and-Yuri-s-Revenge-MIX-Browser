@@ -1,20 +1,25 @@
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, Executor, Future
 import ctypes
 import importlib
 import logging
 import os
 import subprocess
 import sys
-import weakref
+import time
 from pathlib import Path
 from threading import RLock
 from types import ModuleType
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QT_TRANSLATE_NOOP, QTimer, Qt, Signal
 from PySide6.QtWidgets import QWidget
 
 from mix_browser.shared.application_settings import application_directory
+from mix_browser.shared.window_overlay import (
+    WindowDimOverlayLease,
+    acquire_window_dim_overlay,
+)
 
 logger = logging.getLogger(__name__)
 _RUNTIME_LOCK = RLock()
@@ -23,9 +28,7 @@ _VLC_INSTANCE = None
 _VLC_DLL_DIRECTORY = None
 _VLC_RUNTIME_ERROR = ""
 _VLC_RUNTIME_LOADING = False
-_ACTIVE_PLAYERS: weakref.WeakValueDictionary[int, VlcMediaPlayer] = (
-    weakref.WeakValueDictionary()
-)
+_ACTIVE_PLAYERS: dict[int, VlcMediaPlayer] = {}
 
 
 # @arch mix-browser.vlc-runtime-preparation service | en: Loads the embedded libVLC runtime before a media preview needs it | zh: 在媒体预览需要运行时之前加载嵌入式 libVLC
@@ -35,7 +38,10 @@ def prepare_vlc_runtime() -> bool:
 
     if sys.platform != "win32":
         _VLC_RUNTIME_ERROR = (
-            "Embedded VLC media playback is currently available on Windows only."
+            QT_TRANSLATE_NOOP(
+                "VlcMediaPlayer",
+                "Embedded VLC media playback is currently available on Windows only.",
+            )
         )
         return False
 
@@ -53,7 +59,10 @@ def prepare_vlc_runtime() -> bool:
         runtime = VlcMediaPlayer._find_runtime()
         if runtime is None:
             _VLC_RUNTIME_ERROR = (
-                "The VLC runtime is missing. Run tools/prepare_vlc_runtime.bat, then restart the application."
+                QT_TRANSLATE_NOOP(
+                    "VlcMediaPlayer",
+                    "The VLC runtime is missing. Run tools/prepare_vlc_runtime.bat, then restart the application.",
+                )
             )
             return False
         _ensure_plugin_cache(runtime)
@@ -95,7 +104,10 @@ def prepare_vlc_runtime() -> bool:
         return True
     except (Exception, SystemExit):
         logger.exception("Could not load the bundled libVLC runtime")
-        _VLC_RUNTIME_ERROR = "The bundled VLC runtime could not be loaded."
+        _VLC_RUNTIME_ERROR = QT_TRANSLATE_NOOP(
+            "VlcMediaPlayer",
+            "The bundled VLC runtime could not be loaded.",
+        )
         return False
     finally:
         if dll_directory is not None:
@@ -148,13 +160,129 @@ def shutdown_vlc_runtime() -> None:
     global _VLC_INSTANCE, _VLC_DLL_DIRECTORY
 
     for player in tuple(_ACTIVE_PLAYERS.values()):
-        player.shutdown()
+        player.shutdown(wait=True)
     if _VLC_INSTANCE is not None:
         _VLC_INSTANCE.release()
         _VLC_INSTANCE = None
     if _VLC_DLL_DIRECTORY is not None:
         _VLC_DLL_DIRECTORY.close()
         _VLC_DLL_DIRECTORY = None
+
+
+# @arch mix-browser.vlc-stop-native-media utility | en: Stops and detaches VLC media away from the UI thread | zh: 在线程池中停止并分离 VLC 媒体
+def _stop_native_media(
+    player,
+    media,
+    vlc: ModuleType | None,
+    callbacks: tuple[object, ...],
+    media_data: bytes | None,
+) -> tuple[bool, str]:
+    try:
+        player.stop()
+    except Exception as exc:
+        logger.exception("libVLC failed to stop media in the background")
+        stop_error = str(exc)
+    else:
+        stop_error = ""
+
+    if vlc is not None:
+        terminal_states = (
+            vlc.State.Stopped,
+            vlc.State.Ended,
+            vlc.State.Error,
+        )
+        deadline = time.monotonic() + 3.0
+        while True:
+            try:
+                if player.get_state() in terminal_states:
+                    break
+            except Exception as exc:
+                logger.exception("Could not check the stopped libVLC state")
+                return False, str(exc)
+            if time.monotonic() >= deadline:
+                message = stop_error or "libVLC did not reach a stopped state."
+                logger.error("%s", message)
+                return False, message
+            time.sleep(0.01)
+
+    try:
+        player.set_media(None)
+    except Exception as exc:
+        logger.exception("libVLC failed to detach stopped media")
+        return False, str(exc)
+    try:
+        media.release()
+    except Exception as exc:
+        logger.exception("libVLC failed to release stopped media")
+        return False, str(exc)
+    del callbacks, media_data
+    return True, ""
+
+
+# @arch mix-browser.vlc-shutdown-native-player utility | en: Releases a VLC player's media and native player instance | zh: 释放 VLC 播放器的媒体和原生播放器实例
+def _shutdown_native_player(
+    player,
+    media,
+    callbacks: tuple[object, ...],
+    media_data: bytes | None,
+) -> bool:
+    if player is None:
+        return True
+    if media is not None:
+        stopped, _error = _stop_native_media(
+            player,
+            media,
+            _VLC_MODULE,
+            (),
+            None,
+        )
+    else:
+        stopped = True
+    try:
+        player.release()
+    except Exception:
+        logger.exception("libVLC failed to release the Bink player")
+        return False
+    if media is not None and not stopped:
+        try:
+            media.release()
+        except Exception:
+            logger.exception("libVLC failed to release media after player shutdown")
+    del callbacks, media_data
+    return True
+
+
+def _shutdown_native_player_after_stop(
+    stop_future: Future | None,
+    player,
+    media,
+    callbacks: tuple[object, ...],
+    media_data: bytes | None,
+) -> bool:
+    if stop_future is not None:
+        try:
+            stopped, _error = stop_future.result()
+        except Exception:
+            stopped = False
+        if stopped:
+            media = None
+            callbacks = ()
+            media_data = None
+    return _shutdown_native_player(player, media, callbacks, media_data)
+
+
+def _forget_shutdown_player(player_key: int, future: Future) -> None:
+    if future.cancelled():
+        return
+    try:
+        if not bool(future.result()):
+            return
+    except Exception:
+        logger.exception("Background libVLC player cleanup failed")
+        return
+    with _RUNTIME_LOCK:
+        _ACTIVE_PLAYERS.pop(player_key, None)
+
 
 # @arch mix-browser.vlc-media-player component | en: Plays in-memory audio and video through an embedded libVLC player | zh: 通过嵌入式 libVLC 播放内存中的音频和视频
 class VlcMediaPlayer(QWidget):
@@ -164,8 +292,14 @@ class VlcMediaPlayer(QWidget):
     video_size_changed = Signal(int, int)
     media_ready_changed = Signal(bool)
     error_occurred = Signal(str)
+    _media_stop_completed = Signal(int, bool, str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        task_executor: Executor | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setStyleSheet("background-color: black;")
@@ -176,16 +310,24 @@ class VlcMediaPlayer(QWidget):
         self._player = None
         self._media = None
         self._media_data: bytes | None = None
+        self._media_suffix = ""
         self._media_has_video = False
         self._video_size: tuple[int, int] | None = None
         self._pending_media_data: bytes | None = None
         self._pending_media_suffix = ""
         self._callbacks: tuple[object, ...] = ()
+        self._task_executor = task_executor
+        self._media_stopping = False
+        self._media_stop_future: Future | None = None
+        self._media_stop_generation = 0
+        self._shutdown_future: Future | None = None
+        self._video_switch_overlay: WindowDimOverlayLease | None = None
         self._runtime_error = ""
         self._is_playing = False
         self._position_ms = 0
         self._duration_ms = 0
         self._pending_seek_position: int | None = None
+        self._pending_restart_position: int | None = None
         self._error_reported = False
         self._audio_initialized = False
         self._shutting_down = False
@@ -196,6 +338,10 @@ class VlcMediaPlayer(QWidget):
         self._runtime_wait_timer = QTimer(self)
         self._runtime_wait_timer.setInterval(100)
         self._runtime_wait_timer.timeout.connect(self._finish_pending_media_setup)
+        self._media_stop_completed.connect(
+            self._finish_stopping_media,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
     @property
     def is_playing(self) -> bool:
@@ -218,7 +364,8 @@ class VlcMediaPlayer(QWidget):
         self.winId()
 
     def set_media_data(self, data: bytes, media_suffix: str) -> bool:
-        self.stop()
+        self._pending_restart_position = None
+        self.stop(block_interaction=True)
         media_data = bytes(data)
         if not media_data:
             self._report_error(self.tr("The media stream is empty."))
@@ -228,16 +375,11 @@ class VlcMediaPlayer(QWidget):
             self._report_error(self.tr("VLC cannot preview this media format."))
             return False
 
-        if self._ensure_vlc():
-            return self._install_media_data(media_data, suffix)
-        if self._runtime_error:
-            self._report_error(self._runtime_error)
-            return False
-
         self._pending_media_data = media_data
         self._pending_media_suffix = suffix
-        self._runtime_wait_timer.start()
-        return False
+        if self._media_stopping:
+            return False
+        return self._install_pending_media_if_ready()
 
     def _install_media_data(self, media_data: bytes, suffix: str) -> bool:
         cursor = [0]
@@ -305,6 +447,7 @@ class VlcMediaPlayer(QWidget):
             return False
 
         self._media_data = media_data
+        self._media_suffix = suffix
         self._media_has_video = suffix in {".bik", ".bk2"}
         self._callbacks = callbacks
         self._media = media
@@ -318,6 +461,9 @@ class VlcMediaPlayer(QWidget):
         return True
 
     def _finish_pending_media_setup(self) -> None:
+        if self._media_stopping:
+            self._runtime_wait_timer.stop()
+            return
         media_data = self._pending_media_data
         if media_data is None:
             self._runtime_wait_timer.stop()
@@ -337,17 +483,52 @@ class VlcMediaPlayer(QWidget):
         if self._install_media_data(media_data, suffix):
             self.media_ready_changed.emit(True)
 
+    def _install_pending_media_if_ready(self) -> bool:
+        media_data = self._pending_media_data
+        if media_data is None:
+            return False
+        if not self._ensure_vlc():
+            if self._runtime_error:
+                self._pending_media_data = None
+                self._pending_media_suffix = ""
+                self._report_error(self._runtime_error)
+                return False
+            self._runtime_wait_timer.start()
+            return False
+
+        suffix = self._pending_media_suffix
+        self._runtime_wait_timer.stop()
+        self._pending_media_data = None
+        self._pending_media_suffix = ""
+        if self._install_media_data(media_data, suffix):
+            return True
+        return False
+
     def play(self) -> None:
-        if self._player is None or self._media is None:
+        if (
+            self._shutting_down
+            or self._media_stopping
+            or self._player is None
+            or self._media is None
+        ):
             return
         try:
             pending_seek = self._pending_seek_position
-            restart = pending_seek is not None or (
+            ended = (
                 self._vlc is not None
                 and self._player.get_state() == self._vlc.State.Ended
             )
-            if restart:
-                self._player.stop()
+            if pending_seek is not None or ended:
+                media_data = self._media_data
+                media_suffix = self._media_suffix
+                if media_data is None or not media_suffix:
+                    return
+                restart_position = pending_seek if pending_seek is not None else 0
+                self.stop()
+                self._pending_restart_position = restart_position
+                self._pending_media_data = media_data
+                self._pending_media_suffix = media_suffix
+                return
             self._prepare_audio_levels_for_playback()
             if self._player.play() < 0:
                 self._report_error(self.tr("VLC could not play this media."))
@@ -365,10 +546,15 @@ class VlcMediaPlayer(QWidget):
             self._report_error(self.tr("VLC could not play this media."))
 
     def pause(self) -> None:
-        if self._player is None or self._media is None:
+        if (
+            self._shutting_down
+            or self._media_stopping
+            or self._player is None
+            or self._media is None
+            or not self._is_playing
+        ):
             return
         try:
-            self._sync_video_size()
             self._player.set_pause(1)
             self._poll_timer.stop()
             self._set_playing(False)
@@ -376,7 +562,12 @@ class VlcMediaPlayer(QWidget):
             logger.exception("libVLC failed to pause Bink playback")
 
     def seek(self, position_ms: int) -> None:
-        if self._player is None or self._media is None:
+        if (
+            self._shutting_down
+            or self._media_stopping
+            or self._player is None
+            or self._media is None
+        ):
             return
         try:
             position_ms = max(0, int(position_ms))
@@ -395,29 +586,158 @@ class VlcMediaPlayer(QWidget):
         except Exception:
             logger.exception("libVLC failed to seek Bink playback")
 
-    def stop(self) -> None:
+    def stop(self, *, block_interaction: bool = False) -> None:
         self._runtime_wait_timer.stop()
         self._poll_timer.stop()
-        player = self._player
-        media = self._media
-        if player is not None and media is not None:
-            try:
-                player.stop()
-                player.set_media(None)
-            except Exception:
-                logger.exception("libVLC failed to stop Bink playback")
-        if media is not None:
-            try:
-                media.release()
-            except Exception:
-                logger.exception("libVLC failed to release Bink media")
-        self._media = None
-        self._callbacks = ()
-        self._media_data = None
-        self._media_has_video = False
         self._pending_media_data = None
         self._pending_media_suffix = ""
         self._pending_seek_position = None
+        self._pending_restart_position = None
+        if block_interaction and self._media_has_video:
+            self._acquire_video_switch_overlay()
+        if self._media_stopping:
+            return
+        player = self._player
+        media = self._media
+        if player is not None and media is not None:
+            self._media_stopping = True
+            self._media_stop_generation += 1
+            generation = self._media_stop_generation
+            callbacks = self._callbacks
+            media_data = self._media_data
+            if self._task_executor is None:
+                success, error = _stop_native_media(
+                    player,
+                    media,
+                    self._vlc,
+                    callbacks,
+                    media_data,
+                )
+                self._finish_stopping_media(generation, success, error)
+            else:
+                try:
+                    future = self._task_executor.submit(
+                        _stop_native_media,
+                        player,
+                        media,
+                        self._vlc,
+                        callbacks,
+                        media_data,
+                    )
+                except RuntimeError:
+                    logger.exception(
+                        "The shared executor rejected a libVLC stop task"
+                    )
+                    success, error = _stop_native_media(
+                        player,
+                        media,
+                        self._vlc,
+                        callbacks,
+                        media_data,
+                    )
+                    self._finish_stopping_media(generation, success, error)
+                else:
+                    self._media_stop_future = future
+                    future.add_done_callback(
+                        lambda completed, token=generation: self._emit_media_stop_result(
+                            token,
+                            completed,
+                        )
+                    )
+        else:
+            self._clear_media_state()
+            self._release_video_switch_overlay()
+        self._reset_playback_state()
+
+    def _acquire_video_switch_overlay(self) -> None:
+        if self._video_switch_overlay is not None:
+            return
+        owner = self.window()
+        if not owner.isVisible():
+            return
+        try:
+            lease = acquire_window_dim_overlay(
+                owner,
+                dim=False,
+            )
+        except RuntimeError:
+            logger.exception(
+                "Could not block preview-owner input during a video switch"
+            )
+            return
+        self._video_switch_overlay = lease
+
+    def _release_video_switch_overlay(self) -> None:
+        lease = self._video_switch_overlay
+        self._video_switch_overlay = None
+        if lease is None:
+            return
+        lease.release()
+
+    def _emit_media_stop_result(self, generation: int, future: Future) -> None:
+        try:
+            try:
+                success, error = future.result()
+            except CancelledError:
+                success = False
+                error = "cancelled"
+            except Exception as exc:
+                logger.exception("Background libVLC stop task failed")
+                success = False
+                error = str(exc)
+            try:
+                self._media_stop_completed.emit(generation, success, error)
+            except RuntimeError:
+                # The owning widget may have been destroyed while VLC stopped.
+                pass
+        except Exception:
+            logger.exception("Could not report background libVLC stop completion")
+
+    def _finish_stopping_media(
+        self,
+        generation: int,
+        success: bool,
+        error: str,
+    ) -> None:
+        if generation != self._media_stop_generation:
+            return
+        self._media_stop_future = None
+        if self._shutting_down:
+            self._release_video_switch_overlay()
+            return
+        if not success:
+            logger.error("Could not stop previous libVLC media: %s", error)
+            self._media_stopping = False
+            self._pending_media_data = None
+            self._pending_media_suffix = ""
+            try:
+                self._report_error(self.tr("VLC could not play this media."))
+            finally:
+                self._release_video_switch_overlay()
+            return
+        self._clear_media_state()
+        self._media_stopping = False
+        try:
+            if self._pending_media_data is not None:
+                if self._install_pending_media_if_ready():
+                    self.media_ready_changed.emit(True)
+                    restart_position = self._pending_restart_position
+                    self._pending_restart_position = None
+                    if restart_position is not None:
+                        self.play()
+                        if restart_position:
+                            self.seek(restart_position)
+        finally:
+            self._release_video_switch_overlay()
+
+    def _clear_media_state(self) -> None:
+        self._media = None
+        self._callbacks = ()
+        self._media_data = None
+        self._media_suffix = ""
+        self._media_has_video = False
+
+    def _reset_playback_state(self) -> None:
         if self._video_size is not None:
             self._video_size = None
             self.video_size_changed.emit(0, 0)
@@ -429,20 +749,117 @@ class VlcMediaPlayer(QWidget):
             self._duration_ms = 0
             self.duration_changed.emit(0)
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, wait: bool = False) -> None:
         if self._shutting_down:
+            self._release_video_switch_overlay()
+            if wait:
+                self._finish_shutdown_synchronously()
             return
+
         self._shutting_down = True
-        self.stop()
+        self._release_video_switch_overlay()
+        self._runtime_wait_timer.stop()
+        self._poll_timer.stop()
+        self._pending_media_data = None
+        self._pending_media_suffix = ""
+        self._pending_seek_position = None
+        self._pending_restart_position = None
+        if wait:
+            self._finish_shutdown_synchronously()
+            return
+
         player = self._player
+        if player is not None:
+            self._schedule_native_shutdown(
+                self._media_stop_future,
+                player,
+                self._media,
+                self._callbacks,
+                self._media_data,
+            )
+
+    def _schedule_native_shutdown(
+        self,
+        prior_stop: Future | None,
+        player,
+        media,
+        callbacks: tuple[object, ...],
+        media_data: bytes | None,
+    ) -> None:
+        if self._shutdown_future is not None:
+            return
+        player = self._player
+        if player is None:
+            with _RUNTIME_LOCK:
+                _ACTIVE_PLAYERS.pop(id(self), None)
+            return
+        if self._task_executor is None:
+            success = _shutdown_native_player_after_stop(
+                prior_stop,
+                player,
+                media,
+                callbacks,
+                media_data,
+            )
+            if success:
+                self._finish_shutdown_state()
+            return
+        try:
+            future = self._task_executor.submit(
+                _shutdown_native_player_after_stop,
+                prior_stop,
+                player,
+                media,
+                callbacks,
+                media_data,
+            )
+        except RuntimeError:
+            logger.exception("The shared executor rejected a libVLC shutdown task")
+            return
+        self._shutdown_future = future
+        future.add_done_callback(
+            lambda completed, player_key=id(self): _forget_shutdown_player(
+                player_key,
+                completed,
+            )
+        )
+
+    def _finish_shutdown_synchronously(self) -> None:
+        future = self._shutdown_future
+        if future is not None:
+            try:
+                if future.result():
+                    self._finish_shutdown_state()
+                    return
+            except CancelledError:
+                pass
+            except Exception:
+                logger.exception("Background libVLC shutdown task failed")
+
+        prior_stop = self._media_stop_future
+        player = self._player
+        if player is not None:
+            _shutdown_native_player_after_stop(
+                prior_stop,
+                player,
+                self._media,
+                self._callbacks,
+                self._media_data,
+            )
+        self._finish_shutdown_state()
+
+    def _finish_shutdown_state(self) -> None:
         self._player = None
         self._instance = None
-        if player is not None:
-            try:
-                player.release()
-            except Exception:
-                logger.exception("libVLC failed to release the Bink player")
-        _ACTIVE_PLAYERS.pop(id(self), None)
+        self._media_stop_future = None
+        self._shutdown_future = None
+        self._media_stopping = False
+        self._pending_restart_position = None
+        self._clear_media_state()
+        self._reset_playback_state()
+        self._release_video_switch_overlay()
+        with _RUNTIME_LOCK:
+            _ACTIVE_PLAYERS.pop(id(self), None)
 
     def _ensure_vlc(self) -> bool:
         if self._player is not None:
@@ -474,7 +891,8 @@ class VlcMediaPlayer(QWidget):
             self._instance = None
             return False
 
-        _ACTIVE_PLAYERS[id(self)] = self
+        with _RUNTIME_LOCK:
+            _ACTIVE_PLAYERS[id(self)] = self
         return True
 
     @staticmethod
@@ -511,13 +929,19 @@ class VlcMediaPlayer(QWidget):
         return None
 
     def _poll_player(self) -> None:
-        if self._player is None or self._media is None or self._vlc is None:
+        if (
+            self._media_stopping
+            or self._player is None
+            or self._media is None
+            or self._vlc is None
+        ):
             return
         try:
             state = self._player.get_state()
             playing = state == self._vlc.State.Playing
             self._set_playing(playing)
-            self._sync_video_size()
+            if playing and self._video_size is None:
+                self._sync_video_size()
             if playing:
                 self._initialize_audio_track()
 
@@ -542,7 +966,11 @@ class VlcMediaPlayer(QWidget):
             self._poll_timer.stop()
 
     def _sync_video_size(self) -> None:
-        if not self._media_has_video or self._player is None:
+        if (
+            not self._media_has_video
+            or self._video_size is not None
+            or self._player is None
+        ):
             return
         try:
             size = self._player.video_get_size(0)

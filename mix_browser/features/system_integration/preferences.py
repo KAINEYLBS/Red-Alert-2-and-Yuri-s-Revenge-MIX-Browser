@@ -1,21 +1,14 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QT_TRANSLATE_NOOP, Qt, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
     QCheckBox,
-    QDialog,
-    QDialogButtonBox,
-    QFrame,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
-    QPushButton,
-    QScrollArea,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -23,8 +16,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from mix_browser.features.archive.type_detection import MIX_CONTAINER_SUFFIXES
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+    ApplicationPushButton as QPushButton,
+    configure_bulk_selection_button,
+)
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
+from mix_browser.shared.section_group import create_section_group
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
 from mix_browser.shared.semantic_colors import set_semantic_status_style
+from mix_browser.shared.window_chrome import (
+    ApplicationDialog as QDialog,
+    ApplicationMessageBox as QMessageBox,
+)
 
 
 # @arch mix-browser.system-integration-preferences component | en: Lets users configure Windows Explorer integration for MIX files and supported containers | zh: 让用户配置 MIX 文件与受支持容器的 Windows 资源管理器集成
@@ -41,20 +45,15 @@ class SystemIntegrationSettingsPage(QWidget):
         super().__init__(parent)
         self._initial_state = dict(state)
 
-        page_layout = QVBoxLayout(self)
-        page_layout.setContentsMargins(0, 0, 0, 0)
-        page_scroll = QScrollArea(self)
-        page_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        page_scroll.setWidgetResizable(True)
-        content = QWidget(page_scroll)
+        content = self
         layout = QVBoxLayout(content)
-        page_scroll.setWidget(content)
-        page_layout.addWidget(page_scroll)
 
         context_section = QWidget(content)
         context_section_layout = QVBoxLayout(context_section)
         context_section_layout.setContentsMargins(0, 0, 0, 0)
-        context_group = QGroupBox(context_section)
+        context_group, context_heading = create_section_group(
+            self.tr("Windows Explorer"), context_section
+        )
         context_layout = QVBoxLayout(context_group)
         context_bulk_row = QHBoxLayout()
         self.select_all_context_button = QPushButton(
@@ -63,14 +62,14 @@ class SystemIntegrationSettingsPage(QWidget):
         self.clear_all_context_button = QPushButton(
             self.tr("Clear all"), context_group
         )
+        configure_bulk_selection_button(self.select_all_context_button)
+        configure_bulk_selection_button(self.clear_all_context_button)
         self.select_all_context_button.clicked.connect(
             lambda: self._set_general_integrations(True)
         )
         self.clear_all_context_button.clicked.connect(
             lambda: self._set_general_integrations(False)
         )
-        context_heading = QLabel(self.tr("Windows Explorer"), context_group)
-        context_heading.setStyleSheet("font-weight: 600;")
         context_bulk_row.addWidget(context_heading)
         context_bulk_row.addStretch(1)
         context_bulk_row.addWidget(self.select_all_context_button)
@@ -97,12 +96,10 @@ class SystemIntegrationSettingsPage(QWidget):
         context_section_layout.addWidget(context_group)
         layout.addWidget(context_section)
 
-        operation_dialog_group = QGroupBox(content)
-        operation_dialog_layout = QVBoxLayout(operation_dialog_group)
-        operation_dialog_heading = QLabel(
-            self.tr("Explorer operation windows"), operation_dialog_group
+        operation_dialog_group, operation_dialog_heading = create_section_group(
+            self.tr("Explorer operation windows"), content
         )
-        operation_dialog_heading.setStyleSheet("font-weight: 600;")
+        operation_dialog_layout = QVBoxLayout(operation_dialog_group)
         operation_dialog_layout.addWidget(operation_dialog_heading)
         self.operation_dialogs_only_on_issues_checkbox = QCheckBox(
             self.tr(
@@ -131,7 +128,9 @@ class SystemIntegrationSettingsPage(QWidget):
         associations_section = QWidget(content)
         associations_section_layout = QVBoxLayout(associations_section)
         associations_section_layout.setContentsMargins(0, 0, 0, 0)
-        associations_group = QGroupBox(associations_section)
+        associations_group, associations_heading = create_section_group(
+            self.tr("File and container integration"), associations_section
+        )
         associations_layout = QVBoxLayout(associations_group)
         associations_header_row = QHBoxLayout()
         self.select_all_associations_button = QPushButton(
@@ -140,16 +139,14 @@ class SystemIntegrationSettingsPage(QWidget):
         self.clear_all_associations_button = QPushButton(
             self.tr("Clear all"), associations_group
         )
+        configure_bulk_selection_button(self.select_all_associations_button)
+        configure_bulk_selection_button(self.clear_all_associations_button)
         self.select_all_associations_button.clicked.connect(
             lambda: self._set_all_file_container_integrations(True)
         )
         self.clear_all_associations_button.clicked.connect(
             lambda: self._set_all_file_container_integrations(False)
         )
-        associations_heading = QLabel(
-            self.tr("File and container integration"), associations_group
-        )
-        associations_heading.setStyleSheet("font-weight: 600;")
         associations_header_row.addWidget(associations_heading)
         associations_header_row.addStretch(1)
         associations_header_row.addWidget(self.select_all_associations_button)
@@ -203,6 +200,7 @@ class SystemIntegrationSettingsPage(QWidget):
             extension_layout.addWidget(extension_heading)
             row_count = 4 if extension == ".mix" else 3
             table = QTableWidget(row_count, 4, extension_group)
+            install_shape_aware_scrollbars(table)
             table.setHorizontalHeaderLabels(
                 [
                     self.tr("Integration"),
@@ -234,6 +232,7 @@ class SystemIntegrationSettingsPage(QWidget):
             table.horizontalHeader().setSectionResizeMode(
                 3, QHeaderView.ResizeMode.ResizeToContents
             )
+            table.setProperty("_ra2ayrmbFitCellWidgetColumns", [3])
             table.setItem(0, 0, QTableWidgetItem(self.tr("Browse in context menu")))
             table.setItem(1, 0, QTableWidgetItem(self.tr("Open file handler")))
             table.setItem(
@@ -576,9 +575,15 @@ class SystemIntegrationSettingsPage(QWidget):
                 extension
             )
             role = "info"
+        unknown_error = self.tr(
+            QT_TRANSLATE_NOOP(
+                "SystemIntegrationSettingsPage",
+                "Unknown error",
+            )
+        )
         status.setText(text)
         status.setToolTip(
-            f"{text}\n{error or self.tr('Unknown error')}"
+            f"{text}\n{error or unknown_error}"
             if result == "error"
             else text
         )
@@ -640,6 +645,7 @@ class ContainerDefaultHandlerDialog(QDialog):
         layout.addWidget(notice)
 
         self.table = QTableWidget(len(extensions), 3, self)
+        install_shape_aware_scrollbars(self.table)
         self.table.setHorizontalHeaderLabels(
             [self.tr("Extension"), self.tr("Result"), self.tr("Action")]
         )
@@ -655,6 +661,7 @@ class ContainerDefaultHandlerDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.ResizeToContents
         )
+        self.table.setProperty("_ra2ayrmbFitCellWidgetColumns", [2])
         for row, extension in enumerate(extensions):
             self.table.setItem(row, 0, QTableWidgetItem(extension))
             status = QLabel(self.tr("Not triggered"), self.table)
@@ -721,9 +728,15 @@ class ContainerDefaultHandlerDialog(QDialog):
                 "change the default app in a {0} file's Properties."
             ).format(extension)
             role = "info"
+        unknown_error = self.tr(
+            QT_TRANSLATE_NOOP(
+                "ContainerDefaultHandlerDialog",
+                "Unknown error",
+            )
+        )
         status.setText(text)
         status.setToolTip(
-            f"{text}\n{error or self.tr('Unknown error')}"
+            f"{text}\n{error or unknown_error}"
             if result == "error"
             else text
         )
@@ -750,20 +763,35 @@ def show_container_open_probe_notice(
     if is_default is True:
         message = QApplication.translate(
             context,
-            "Windows reports {0} as the current default for {1} files.",
+            QT_TRANSLATE_NOOP(
+                "SystemIntegrationSettingsPage",
+                "Windows reports {0} as the current default for {1} files.",
+            ),
         )
     elif is_default is False:
         message = QApplication.translate(
             context,
-            "{0} received the sample-open request. If {1} files are not associated with {0}, change the default app in a {1} file's Properties.",
+            QT_TRANSLATE_NOOP(
+                "SystemIntegrationSettingsPage",
+                "{0} received the sample-open request. If {1} files are not associated with {0}, change the default app in a {1} file's Properties.",
+            ),
         )
     else:
         message = QApplication.translate(
             context,
-            "{0} received the sample-open request. If {1} files are not associated with {0}, change the default app in a {1} file's Properties.",
+            QT_TRANSLATE_NOOP(
+                "SystemIntegrationSettingsPage",
+                "{0} received the sample-open request. If {1} files are not associated with {0}, change the default app in a {1} file's Properties.",
+            ),
         )
     QMessageBox.information(
         None,
-        QApplication.translate(context, "Container File Association"),
+        QApplication.translate(
+            context,
+            QT_TRANSLATE_NOOP(
+                "SystemIntegrationSettingsPage",
+                "Container File Association",
+            ),
+        ),
         message.format(APPLICATION_DISPLAY_NAME, extension),
     )

@@ -10,9 +10,7 @@ from PySide6.QtCore import QRegularExpression
 from mix_browser.features.archive.domain import MixArchiveIndex, MixEntry
 from mix_browser.features.archive.loader import MixArchiveLoader
 from mix_browser.features.archive.type_detection import (
-    CONTENT_TYPE_SUFFIX_OVERRIDES,
     detect_content_type,
-    detect_content_type_for_suffix,
 )
 from mix_browser.features.browser.asset_preview import (
     FallbackPaletteClassifier,
@@ -70,6 +68,7 @@ class SearchOutcome:
     hits: tuple[SearchHit, ...]
     cancelled: bool = False
     truncated: bool = False
+    exact_match_stopped: bool = False
     error: str | None = None
 
 
@@ -88,16 +87,27 @@ def search_from_root(
     palette_directory: Path | None = None,
     palette_theater: str = "auto",
     palette_library: tuple[PaletteLibraryRule, ...] = (),
+    stop_on_exact_name_match: bool = False,
+    on_hits: Callable[[tuple[SearchHit, ...]], None] | None = None,
 ) -> SearchOutcome:
     if result_limit is not None and result_limit <= 0:
         raise ValueError("The result limit must be positive.")
     pattern = query if regular_expression else QRegularExpression.escape(query)
+    pattern_options = QRegularExpression.PatternOption.CaseInsensitiveOption
     expression = QRegularExpression(
         pattern,
-        QRegularExpression.PatternOption.CaseInsensitiveOption,
+        pattern_options,
     )
     if not expression.isValid():
         return SearchOutcome((), error=expression.errorString())
+    exact_name_expression = None
+    if stop_on_exact_name_match and query:
+        exact_name_expression = QRegularExpression(
+            rf"\A(?:{pattern})\z",
+            pattern_options,
+        )
+        if not exact_name_expression.isValid():
+            return SearchOutcome((), error=exact_name_expression.errorString())
 
     archive_session = archive_loader.create_session(name_game=name_game)
     palette_classifier = (
@@ -113,11 +123,20 @@ def search_from_root(
     hits: list[SearchHit] = []
     cancelled = False
     truncated = False
+    exact_match_stopped = False
 
-    def add_hit(hit: SearchHit) -> None:
+    def add_hit(hit: SearchHit, name: str) -> None:
+        nonlocal exact_match_stopped
         if fallback_palette_only and hit.uses_fallback_palette is not True:
             return
         hits.append(hit)
+        if on_hits is not None:
+            on_hits((hit,))
+        if (
+            exact_name_expression is not None
+            and exact_name_expression.match(name).hasMatch()
+        ):
+            exact_match_stopped = True
 
     def matches(relative_path: str) -> bool:
         return not query or expression.match(relative_path).hasMatch()
@@ -167,8 +186,11 @@ def search_from_root(
                         archive_chain=archive_chain,
                         entry_id=entry.file_id,
                         uses_fallback_palette=uses_fallback_palette,
-                    )
+                    ),
+                    name,
                 )
+                if exact_match_stopped:
+                    return
 
             if not _is_nested_mix(entry):
                 continue
@@ -200,7 +222,7 @@ def search_from_root(
                 ancestor_ranges | {identity},
                 depth + 1,
             )
-            if cancelled:
+            if cancelled or exact_match_stopped:
                 return
 
     if root.archive is not None:
@@ -217,7 +239,7 @@ def search_from_root(
         pending: list[tuple[Path, str, tuple[DirectoryPageLocation, ...]]] = [
             (root.directory.path, "", (root.directory,))
         ]
-        while pending and not cancelled:
+        while pending and not cancelled and not exact_match_stopped:
             directory, relative_directory, directory_chain = pending.pop()
             if cancellation_requested():
                 cancelled = True
@@ -247,8 +269,11 @@ def search_from_root(
                                     "Link",
                                     physical_path=path,
                                     directory_chain=directory_chain,
-                                )
+                                ),
+                                directory_entry.name,
                             )
+                            if exact_match_stopped:
+                                break
                         continue
                     is_directory = directory_entry.is_dir(follow_symlinks=False)
                     is_file = not is_directory and directory_entry.is_file(
@@ -288,8 +313,11 @@ def search_from_root(
                                 physical_path=path,
                                 directory_chain=directory_chain,
                                 uses_fallback_palette=uses_fallback_palette,
-                            )
+                            ),
+                            directory_entry.name,
                         )
+                        if exact_match_stopped:
+                            break
                     if is_directory:
                         child_location = DirectoryPageLocation(
                             path,
@@ -329,17 +357,23 @@ def search_from_root(
                             frozenset({identity}),
                             0,
                         )
-                        if cancelled:
+                        if cancelled or exact_match_stopped:
                             break
                 except OSError:
                     continue
-            pending.extend(reversed(child_directories))
+            if not exact_match_stopped:
+                pending.extend(reversed(child_directories))
 
     hits.sort(key=lambda hit: (hit.relative_path.casefold(), hit.relative_path))
     if result_limit is not None and len(hits) > result_limit:
         hits = hits[:result_limit]
         truncated = True
-    return SearchOutcome(tuple(hits), cancelled=cancelled, truncated=truncated)
+    return SearchOutcome(
+        tuple(hits),
+        cancelled=cancelled,
+        truncated=truncated,
+        exact_match_stopped=exact_match_stopped,
+    )
 
 
 def _entry_name(entry: MixEntry) -> str:
@@ -372,8 +406,6 @@ def _is_mix_file(path: Path) -> bool:
 def _path_type(path: Path) -> str:
     raw_suffix = path.suffix.casefold()
     suffix = raw_suffix[1:].upper()
-    if suffix and raw_suffix not in CONTENT_TYPE_SUFFIX_OVERRIDES:
-        return suffix
     try:
         metadata = path.stat()
         with path.open("rb") as source:
@@ -381,7 +413,7 @@ def _path_type(path: Path) -> str:
     except OSError:
         return "File"
     return (
-        detect_content_type_for_suffix(prefix, metadata.st_size, raw_suffix)
+        detect_content_type(prefix, metadata.st_size)
         or suffix
         or "File"
     )

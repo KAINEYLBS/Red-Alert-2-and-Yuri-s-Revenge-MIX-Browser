@@ -4,6 +4,7 @@ import configparser
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -11,19 +12,28 @@ import struct
 import tempfile
 import wave
 from array import array
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from concurrent.futures import (
     CancelledError,
     Future,
     TimeoutError as FutureTimeoutError,
 )
 from dataclasses import dataclass, replace
-from difflib import SequenceMatcher
+from fractions import Fraction
 from pathlib import Path
 from threading import Event, RLock
+from typing import BinaryIO
 
-from PySide6.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import (
+    QByteArray,
+    QBuffer,
+    QCoreApplication,
+    QIODevice,
+    QT_TRANSLATE_NOOP,
+)
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 
 from mix_browser.features.archive.dat_format import DatRecord, parse_xcc_dat_contents
 from mix_browser.features.archive.domain import (
@@ -32,16 +42,30 @@ from mix_browser.features.archive.domain import (
     read_mix_entry_bytes,
     read_mix_entry_prefix,
 )
-from mix_browser.features.archive.loader import MixArchiveLoader
+from mix_browser.features.archive.loader import MixArchiveLoadSession, MixArchiveLoader
 from mix_browser.features.archive.type_detection import detect_content_type
 from mix_browser.shared.application_settings import user_data_directory
 from mix_browser.features.browser.document_data import (
     DocumentPreviewResult,
     load_document_preview,
 )
+from mix_browser.features.browser.animation_timing import (
+    AnimationTimingRules,
+    parse_animation_timing_rules,
+)
+from mix_browser.features.browser.shp_sequences import (
+    ShpFrameSegment,
+    ShpFrameSegmentOpening,
+    resolve_shp_frame_segments,
+)
+from mix_browser.features.browser.theater_variants import (
+    NEW_THEATER_PLACEHOLDER_LETTERS as _NEW_THEATER_PLACEHOLDER_LETTERS,
+    THEATER_LETTER_TO_CODE as _THEATER_LETTER_TO_CODE,
+    new_theater_variant_matches as _new_theater_variant_matches,
+    new_theater_variant_signatures as _new_theater_variant_signatures,
+)
 from mix_browser.features.browser.file_type_support import (
-    DIRECT_PREVIEW_SUFFIXES as _DIRECT_PREVIEW_SUFFIXES,
-    DIRECT_PREVIEW_TYPES as _DIRECT_PREVIEW_TYPES,
+    IMAGE_PREVIEW_TYPES as _IMAGE_PREVIEW_TYPES,
     MAX_DAT_PREVIEW_BYTES as _MAX_DAT_PREVIEW_BYTES,
     MAX_IMAGE_PREVIEW_BYTES as _MAX_IMAGE_BYTES,
     MAX_IMAGE_PREVIEW_PIXELS as _MAX_IMAGE_PIXELS,
@@ -50,7 +74,9 @@ from mix_browser.features.browser.file_type_support import (
 )
 
 
-_MAX_SHP_FRAMES = 2048
+_LOGGER = logging.getLogger(__name__)
+_MAX_SHP_FRAME_CACHE_BYTES = 32 * 1024 * 1024
+_MAX_SHP_FRAME_CACHE_ENTRIES = 256
 _MAX_VXL_LIMBS = 32
 _MAX_VXL_VOXELS = 300_000
 _MAX_VXL_SURFACE_FACES = 120_000
@@ -61,9 +87,11 @@ _VXL_LIMB_HEADER_SIZE = 28
 _VXL_LIMB_FOOTER_SIZE = 92
 _MAX_GAME_PALETTE_ARCHIVES = 2048
 _MAX_GAME_PALETTES = 256
-_MAX_GAME_RULE_CONFIGS = 16
 _MAX_GAME_RULE_CONFIG_BYTES = 4 * 1024 * 1024
-_GAME_RULE_CONFIG_NAMES = ("rules.ini", "rulesmd.ini", "art.ini", "artmd.ini")
+_GAME_CONFIG_FILE_PAIRS = {
+    "ra2": ("rules.ini", "art.ini"),
+    "yr": ("rulesmd.ini", "artmd.ini"),
+}
 _PALETTE_RESOURCE_REFERENCE_FIELDS = (
     "image",
     "buildup",
@@ -90,8 +118,9 @@ _ANIMATION_REFERENCE_FIELDS = (
     "debrisanims",
     "deathanims",
 )
+_UNIT_CONTEXT_ANIMATION_FIELDS = frozenset({"deployinganim"})
 _MIN_PALETTE_PREFIX_STEM_LENGTH = 6
-_MIN_PALETTE_NAME_SIMILARITY = 0.7
+_MIN_PALETTE_FAMILY_PREFIX_LENGTH = 3
 _THEATER_SUFFIXES = {
     "tem": ("unittem.pal", "isotem.pal"),
     "sno": ("unitsno.pal", "isosno.pal"),
@@ -121,15 +150,6 @@ _THEATER_ARCHIVE_THEATERS = {
     "lun": "lun",
     "urbann": "ubn",
     "ubn": "ubn",
-}
-_NEW_THEATER_PLACEHOLDER_LETTERS = frozenset({"g", "t"})
-_THEATER_LETTER_TO_CODE = {
-    "a": "sno",
-    "d": "des",
-    "l": "lun",
-    "n": "ubn",
-    "t": "tem",
-    "u": "urb",
 }
 _PaletteCancellationSignal = Event | Callable[[], bool] | None
 
@@ -215,6 +235,348 @@ class IndexedFrame:
     is_empty: bool = False
 
 
+class _ShpDataSource:
+    def __init__(
+        self,
+        *,
+        size: int,
+        data: bytes | None = None,
+        path: Path | None = None,
+        base_offset: int = 0,
+    ) -> None:
+        self.size = size
+        self._data = data
+        self._path = path
+        self._base_offset = base_offset
+
+    @classmethod
+    def from_archive_entry(
+        cls,
+        archive: MixArchiveIndex,
+        entry: MixEntry,
+    ) -> _ShpDataSource:
+        base_offset = archive.data_start + entry.offset
+        source_end = archive.source_offset + archive.source_size
+        if (
+            entry.size <= 0
+            or base_offset < archive.source_offset
+            or base_offset + entry.size > source_end
+        ):
+            raise ValueError(
+                QCoreApplication.translate(
+                    "EntryPreviewPane",
+                    "A SHP frame offset extends beyond the sprite data.",
+                )
+            )
+        return cls(
+            size=entry.size,
+            path=archive.path,
+            base_offset=base_offset,
+        )
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> _ShpDataSource:
+        return cls(size=len(data), data=data)
+
+    @contextmanager
+    def open_at(self, offset: int) -> Iterator[BinaryIO]:
+        if not 0 <= offset <= self.size:
+            raise ValueError(
+                QCoreApplication.translate(
+                    "EntryPreviewPane",
+                    "A SHP frame offset extends beyond the sprite data.",
+                )
+            )
+        if self._data is not None:
+            stream = io.BytesIO(self._data)
+        elif self._path is not None:
+            stream = self._path.open("rb")
+        else:
+            raise OSError("The SHP data source is unavailable.")
+        try:
+            stream.seek(self._base_offset + offset)
+            yield stream
+        finally:
+            stream.close()
+
+    def read_range(
+        self,
+        offset: int,
+        size: int,
+        cancellation_event: _PaletteCancellationSignal,
+    ) -> bytes:
+        if size < 0 or offset < 0 or offset + size > self.size:
+            raise ValueError(
+                QCoreApplication.translate(
+                    "EntryPreviewPane",
+                    "The SHP frame table is incomplete.",
+                )
+            )
+        with self.open_at(offset) as stream:
+            chunks = bytearray()
+            remaining = size
+            while remaining:
+                _check_preview_cancellation(cancellation_event)
+                chunk = stream.read(min(256 * 1024, remaining))
+                if not chunk:
+                    raise ValueError(
+                        QCoreApplication.translate(
+                            "EntryPreviewPane",
+                            "The SHP frame table is incomplete.",
+                        )
+                    )
+                chunks.extend(chunk)
+                remaining -= len(chunk)
+            _check_preview_cancellation(cancellation_event)
+            return bytes(chunks)
+
+
+@dataclass(frozen=True)
+class _ShpFrameHeader:
+    x: int
+    y: int
+    width: int
+    height: int
+    compression: int
+    offset: int
+    end: int
+    is_empty: bool
+
+
+# @arch mix-browser.shp-frame-sequence model | en: Decodes SHP frames on demand and keeps a bounded cache | zh: 按需解码 SHP 帧并维护有界缓存
+class ShpFrameSequence(Sequence[IndexedFrame]):
+    def __init__(
+        self,
+        source: _ShpDataSource,
+        canvas_width: int,
+        canvas_height: int,
+        headers: tuple[_ShpFrameHeader, ...],
+    ) -> None:
+        self._source = source
+        self._canvas_width = canvas_width
+        self._canvas_height = canvas_height
+        self._canvas_pixels = canvas_width * canvas_height
+        self._headers = headers
+        self._cache: OrderedDict[int, IndexedFrame] = OrderedDict()
+        self._cache_bytes = 0
+        self._cache_lock = RLock()
+
+    def __len__(self) -> int:
+        return len(self._headers)
+
+    def is_empty_frame(self, index: int) -> bool:
+        if index < 0:
+            index += len(self._headers)
+        if not 0 <= index < len(self._headers):
+            raise IndexError("SHP frame index out of range.")
+        header = self._headers[index]
+        return header.is_empty or header.width == 0 or header.height == 0
+
+    def __getitem__(
+        self,
+        index: int | slice,
+    ) -> IndexedFrame | tuple[IndexedFrame, ...]:
+        if isinstance(index, slice):
+            return tuple(self[item] for item in range(*index.indices(len(self))))
+        if not isinstance(index, int):
+            raise TypeError("SHP frame indices must be integers or slices.")
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError("SHP frame index out of range.")
+        return self.get_frame(index)
+
+    def __iter__(self) -> Iterator[IndexedFrame]:
+        for index in range(len(self)):
+            yield self[index]
+
+    def get_frame(
+        self,
+        index: int,
+        cancellation_event: _PaletteCancellationSignal = None,
+    ) -> IndexedFrame:
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError("SHP frame index out of range.")
+        _check_preview_cancellation(cancellation_event)
+        with self._cache_lock:
+            cached = self._cache.get(index)
+            if cached is not None:
+                self._cache.move_to_end(index)
+                return cached
+            frame = self._decode_frame(index, cancellation_event)
+            frame_bytes = len(frame.pixels)
+            if frame_bytes <= _MAX_SHP_FRAME_CACHE_BYTES:
+                self._cache[index] = frame
+                self._cache_bytes += frame_bytes
+                while (
+                    self._cache_bytes > _MAX_SHP_FRAME_CACHE_BYTES
+                    or len(self._cache) > _MAX_SHP_FRAME_CACHE_ENTRIES
+                ):
+                    _old_index, old_frame = self._cache.popitem(last=False)
+                    self._cache_bytes -= len(old_frame.pixels)
+            return frame
+
+    def _decode_frame(
+        self,
+        index: int,
+        cancellation_event: _PaletteCancellationSignal,
+    ) -> IndexedFrame:
+        header = self._headers[index]
+        if header.is_empty or header.width == 0 or header.height == 0:
+            return IndexedFrame(
+                self._canvas_width,
+                self._canvas_height,
+                bytes(self._canvas_pixels),
+                is_empty=True,
+            )
+
+        canvas = bytearray(self._canvas_pixels)
+        copy_width = max(0, min(header.width, self._canvas_width - header.x))
+        copy_height = max(0, min(header.height, self._canvas_height - header.y))
+        frame_range_size = header.end - header.offset
+        consumed = 0
+
+        with self._source.open_at(header.offset) as stream:
+
+            def read_exact(size: int, message: str) -> bytes:
+                nonlocal consumed
+                if size < 0 or consumed + size > frame_range_size:
+                    raise ValueError(
+                        QCoreApplication.translate("EntryPreviewPane", message)
+                    )
+                data = bytearray()
+                remaining = size
+                while remaining:
+                    _check_preview_cancellation(cancellation_event)
+                    chunk = stream.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError(
+                            QCoreApplication.translate("EntryPreviewPane", message)
+                        )
+                    data.extend(chunk)
+                    remaining -= len(chunk)
+                consumed += size
+                return bytes(data)
+
+            for row in range(header.height):
+                if row & 0x1F == 0:
+                    _check_preview_cancellation(cancellation_event)
+                if header.compression in {0, 1}:
+                    row_pixels = read_exact(
+                        header.width,
+                        QT_TRANSLATE_NOOP(
+                            "EntryPreviewPane",
+                            "An uncompressed SHP frame is incomplete.",
+                        ),
+                    )
+                else:
+                    scanline_header = read_exact(
+                        2,
+                        QT_TRANSLATE_NOOP(
+                            "EntryPreviewPane",
+                            "A compressed SHP scanline header is incomplete.",
+                        ),
+                    )
+                    scanline_size = struct.unpack("<H", scanline_header)[0]
+                    encoded_size = scanline_size - 2
+                    encoded = read_exact(
+                        encoded_size,
+                        QT_TRANSLATE_NOOP(
+                            "EntryPreviewPane",
+                            "A compressed SHP scanline exceeds its frame range.",
+                        ),
+                    )
+                    if header.compression == 2:
+                        if len(encoded) != header.width:
+                            raise ValueError(
+                                QCoreApplication.translate(
+                                    "EntryPreviewPane",
+                                    "A compressed SHP scanline has an unexpected width.",
+                                )
+                            )
+                        row_pixels = encoded
+                    else:
+                        decoded_row = bytearray(header.width)
+                        output = 0
+                        source_index = 0
+                        while (
+                            source_index < len(encoded)
+                            and output < header.width
+                        ):
+                            value = encoded[source_index]
+                            source_index += 1
+                            if value == 0:
+                                if source_index >= len(encoded):
+                                    raise ValueError(
+                                        QCoreApplication.translate(
+                                            "EntryPreviewPane",
+                                            "A SHP zero-run is incomplete.",
+                                        )
+                                    )
+                                count = encoded[source_index]
+                                source_index += 1
+                                run_length = count or 1
+                                output += min(run_length, header.width - output)
+                            else:
+                                decoded_row[output] = value
+                                output += 1
+                        if output != header.width:
+                            raise ValueError(
+                                QCoreApplication.translate(
+                                    "EntryPreviewPane",
+                                    "A compressed SHP scanline does not fill its frame width.",
+                                )
+                            )
+                        row_pixels = decoded_row
+
+                if row < copy_height and copy_width:
+                    target_start = (
+                        (header.y + row) * self._canvas_width + header.x
+                    )
+                    canvas[
+                        target_start : target_start + copy_width
+                    ] = row_pixels[:copy_width]
+
+        _check_preview_cancellation(cancellation_event)
+        return IndexedFrame(
+            self._canvas_width,
+            self._canvas_height,
+            bytes(canvas),
+        )
+
+
+# @arch mix-browser.recognize-shp-shadow-layout utility | en: Recognizes a per-file SHP shadow half from its indexed mask pixels | zh: 根据索引遮罩像素识别单个 SHP 的阴影半区
+def _shp_has_recognized_paired_shadow_layout(
+    frames: Sequence[IndexedFrame],
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> bool:
+    frame_count = len(frames)
+    if frame_count < 2 or frame_count % 2:
+        return False
+    half = frame_count // 2
+    shadow_frame_count = 0
+    for shadow_index in range(half, frame_count):
+        _check_preview_cancellation(cancellation_event)
+        shadow = (
+            frames.get_frame(shadow_index, cancellation_event)
+            if isinstance(frames, ShpFrameSequence)
+            else frames[shadow_index]
+        )
+        pixels = shadow.pixels
+        if shadow.is_empty or not any(pixels):
+            continue
+        if max(pixels, default=0) > 1:
+            return False
+        shadow_frame_count += 1
+
+    # A shadow frame's partner is determined by its position in the paired
+    # halves. The paired image's palette indices say nothing about whether the
+    # second-half frame is a shadow, so do not use image color content here.
+    return shadow_frame_count > 0
+
+
 @dataclass(frozen=True)
 class PaletteOption:
     name: str
@@ -259,7 +621,10 @@ PALETTE_SELECTION_STAGES = (
         "game_rules",
         QT_TRANSLATE_NOOP("EntryPreviewPane", "Game Rule"),
         (
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "Read {0} from the configured game folder and from MIX archives under it, including nested MIX archives."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "Read one matching Rules/Art pair: rules.ini and art.ini for RA2, or rulesmd.ini and artmd.ini for YR."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "Keep Rules and Art separate. Match the exact-case Rules key Image to the exact-case Art section named by its value; if Image is absent, match the exact-case section names."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "Loose game-root files take priority. MIX sources are checked in this order: numbered expansion archives, the matching main archive, then its direct local/localmd child. Higher expansion numbers take priority."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "YR 1.000 uses expand##.mix when no expandmd##.mix exists. Other nested MIX archives are not searched for Rules/Art files."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Resolve rules by asset section name and Art resource references, including buildup, bib, active animation, idle animation, and special overlay assets. NewTheater variants can link a theater-specific asset back to its base section."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Rules [Animations] and animation-reference fields identify animation SHPs; particle Image references identify particle graphics; [OverlayTypes] and [TerrainTypes] identify terrain SHPs; weapon Projectile links identify projectile Image SHPs; [VoxelAnims] identifies unit-palette VXLs."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Use the first applicable target source in this order: non-default CustomPalette; non-default Palette; enabled AltPalette; enabled NewTheater; enabled AnimPalette; enabled TerrainPalette; Cameo/AltCameo and SidebarImage links; ICON/UICO cameo defaults; then animation, building, terrain, or unit defaults inferred from Art fields and file type. Boolean flags accept yes, true, or 1, case-insensitively. Lower-priority target sources are not tried after a source applies."),
@@ -270,7 +635,6 @@ PALETTE_SELECTION_STAGES = (
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Cameo and AltCameo use UnitArt.CameoPalette, default cameo.pal. SidebarImage uses SidebarPalette, also default cameo.pal. An animation variant that matches an Art object family inherits that family's palette rules; otherwise it defaults to anim.pal. If AnimPalette is present but disabled and TerrainPalette does not match, the current rule logic returns the theater unit palette. Building and unit defaults use the theater unit palette; terrain defaults use the theater ISO palette."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Check only the expected name or names returned by the first applicable target source. For each name, compare palette basenames case-insensitively and check current-MIX/same-folder palettes before game-folder palettes. A local copy wins over a game-folder copy with the same basename, even when their colors differ. If multiple local palettes have that basename, choose by the local candidate order: case-insensitive full name, source, then color values. If that source's returned names are absent from both places, continue to inference instead of trying lower-priority target sources."),
         ),
-        detail_format_arguments=((0, (", ".join(_GAME_RULE_CONFIG_NAMES),)),),
     ),
     PaletteSelectionStage(
         "inference",
@@ -278,21 +642,21 @@ PALETTE_SELECTION_STAGES = (
         (
             QT_TRANSLATE_NOOP("EntryPreviewPane", "First compare asset and palette basename stems for exact equality, case-insensitively, with no minimum-length requirement. Check current-MIX/same-folder palettes before game-folder palettes."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "A SHP in cameo.mix uses cameo.pal when available."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "Numbered loading-screen SHPs use ldscrna.pal for the A and B families, ldscrns.pal for the S family, and ldscrn.pal for other letter families. Named loading-screen SHPs first use a matching mpls<name>.pal palette when available, then mpls.pal. Exact matches in the current MIX or same folder take precedence."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "After exact basename and archive-context matches, a one-frame SHP with a 60 by 48 canvas is treated as a cameo and uses cameo.pal when available; this precedes prefix and similarity matching."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "For SHPs in ISO MIX archives, parse iso<theater> or iso<theater>md and use that theater's ISO palette; temp and snow are aliases for tem and sno. isogen and isogenmd use the configured theater; Auto uses tem. This follows exact basename matching and precedes prefix and similarity matching."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "For SHP assets in a named non-ISO theater MIX, infer the theater from the nearest matching archive name and use its unit palette. Recognized names include temperat, snow/snowmd, urban, desert/des, lunar/lun, and urbann/ubn. This follows exact basename matching and precedes prefix and similarity matching."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "Numbered loading-screen SHPs use ldscrna.pal for the A and B families, ldscrns.pal for the S family, and ldscrn.pal for other letter families. Named SHPs in RA2 load.mix use mpls.pal, except Observer uses mplsobs.pal. In YR loadmd.mix, named SHPs use mpls plus the first letter of the name (for example, Cuba uses mplsc.pal); United Kingdom uses mplsuk.pal, Observer uses mplsobs.pal, and Yuri uses mpyls.pal. A matching family palette is preferred over the generic mpls.pal fallback. Exact matches in the current MIX or same folder take precedence."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "After exact basename and archive-context matches, a one-frame SHP with a 60 by 48 canvas is treated as a cameo and uses cameo.pal when available; this precedes prefix and family matching."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "For SHPs in ISO MIX archives, parse iso<theater> or iso<theater>md and use that theater's ISO palette; temp and snow are aliases for tem and sno. isogen and isogenmd use the configured theater; Auto uses tem. This follows exact basename matching and precedes prefix and family matching."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "For SHP assets in a named non-ISO theater MIX, infer the theater from the nearest matching archive name and use its unit palette. Recognized names include temperat, snow/snowmd, urban, desert/des, lunar/lun, and urbann/ubn. This follows exact basename matching and precedes prefix and family matching."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "Built-in SHP UI families use their matching game palettes: arrow uses mousepal.pal; ebtn-dn/up use sdbtnanm.pal; pipbrd, pips/pips2, and progbar/progbar2/progbarm use sidebar.pal."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "If there is no exact stem match, compare filename prefixes. A palette stem must contain at least {0} characters and prefix-match the asset stem; the longest match wins. Check current-MIX/same-folder palettes before game-folder palettes."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "If no exact or prefix match applies, compare case-folded filename stems of current-MIX/same-folder palettes with difflib.SequenceMatcher.ratio. Choose the highest-scoring local palette only when its score is greater than {0:.0%}; break ties by case-insensitive palette name, source, then color values."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "If no local similarity score is greater than {0:.0%}, compare game-directory palette stems with the same method and threshold. Break ties by case-insensitive palette name, source, then color values."),
-            QT_TRANSLATE_NOOP("EntryPreviewPane", "If neither similarity step matches, choose one local palette deterministically by case-insensitive palette name, source, then color values. Do not choose an unrelated game-directory palette at this step."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "If no exact or prefix match applies, compare case-folded asset and current-MIX/same-folder palette stems. A family match requires at least {0} shared leading characters; prefer the longest shared prefix. Break ties by case-insensitive palette name, source, then color values."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "If no local family match applies, compare game-directory palette stems using the same shared-prefix rule and minimum length of {0}. Break ties by case-insensitive palette name, source, then color values."),
+            QT_TRANSLATE_NOOP("EntryPreviewPane", "If neither local nor game-directory family matching applies, choose one local palette deterministically by case-insensitive palette name, source, then color values. Do not choose an unrelated game-directory palette at this step."),
             QT_TRANSLATE_NOOP("EntryPreviewPane", "If inference finds no palette and no local palette is available, use grayscale."),
         ),
         detail_format_arguments=(
             (7, (_MIN_PALETTE_PREFIX_STEM_LENGTH,)),
-            (8, (_MIN_PALETTE_NAME_SIMILARITY,)),
-            (9, (_MIN_PALETTE_NAME_SIMILARITY,)),
+            (8, (_MIN_PALETTE_FAMILY_PREFIX_LENGTH,)),
+            (9, (_MIN_PALETTE_FAMILY_PREFIX_LENGTH,)),
         ),
     ),
     PaletteSelectionStage(
@@ -314,6 +678,7 @@ PALETTE_USE_GROUPS = (
     ("terrain", QT_TRANSLATE_NOOP("EntryPreviewPane", "Terrain")),
     ("animation", QT_TRANSLATE_NOOP("EntryPreviewPane", "Animations and Effects")),
     ("projectile", QT_TRANSLATE_NOOP("EntryPreviewPane", "Projectiles")),
+    ("loading", QT_TRANSLATE_NOOP("EntryPreviewPane", "Loading Screens")),
     ("interface", QT_TRANSLATE_NOOP("EntryPreviewPane", "Interface and Cameos")),
     ("other", QT_TRANSLATE_NOOP("EntryPreviewPane", "Other or Unclassified")),
 )
@@ -326,21 +691,152 @@ class PaletteLibraryRule:
     asset_pattern: str = ""
 
 
-# The persisted index is keyed only by path; explicit refresh is the only invalidation path.
+# @arch mix-browser.game-config-file model | en: Holds a selected game configuration file and its resolved source path | zh: 保存选中的游戏配置文件及其实际来源路径
+@dataclass(frozen=True)
+class _GameConfigFile:
+    data: bytes
+    source: str
+
+
+# @arch mix-browser.game-config-text-decoder utility | en: Decodes cached Rules and Art bytes using the supported game configuration encodings | zh: 使用支持的游戏配置编码解码缓存的 Rules 与 Art 字节
+def _decode_game_config_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+# @arch mix-browser.game-config-conflict model | en: Identifies a repeated Rules or Art entry that prevents reliable timing lookup | zh: 标识导致时序规则无法可靠读取的重复 Rules 或 Art 项
+@dataclass(frozen=True)
+class GameConfigConflict:
+    config_kind: str
+    conflict_kind: str
+    section: str
+    key: str = ""
+
+
+# @arch mix-browser.game-config-variant model | en: Holds one version's parsed Art rules, source files, configuration snapshots, timing conflicts, and SHP frame segments | zh: 保存单个版本解析后的 Art 规则、来源文件与配置快照、时序冲突及 SHP 帧分段
+@dataclass(frozen=True)
+class GameConfigVariant:
+    art_rules: dict[str, dict[str, str]]
+    rules_source: str = ""
+    art_source: str = ""
+    timing_conflicts: dict[str, tuple[GameConfigConflict, ...]] | None = None
+    shp_segments: dict[str, tuple[ShpFrameSegment, ...]] | None = None
+    rules_text: str = ""
+    art_text: str = ""
+
+
+# @arch mix-browser.game-palette-catalog model | en: Holds game palettes and independent RA2/YR configuration variants | zh: 保存游戏色盘以及彼此独立的 RA2/YR 配置版本
+@dataclass(frozen=True)
+class GamePaletteCatalog:
+    palettes: tuple[PaletteOption, ...]
+    variants: dict[str, GameConfigVariant]
+
+    @property
+    def available_variants(self) -> tuple[str, ...]:
+        return tuple(variant for variant in ("ra2", "yr") if variant in self.variants)
+
+    @property
+    def default_variant(self) -> str:
+        if "yr" in self.variants:
+            return "yr"
+        if "ra2" in self.variants:
+            return "ra2"
+        return "yr"
+
+    def resolve_variant(self, requested: str) -> str:
+        if requested in self.variants:
+            return requested
+        return self.default_variant
+
+    def config_for(self, variant: str) -> GameConfigVariant:
+        resolved = self.resolve_variant(variant)
+        return self.variants.get(resolved, GameConfigVariant({}))
+
+
+# @arch mix-browser.game-palette-catalog-input-fingerprint utility | en: Fingerprints target files used by the palette catalog's existing invalidation policy | zh: 按色盘目录原有失效策略为目标文件生成指纹
+def _game_palette_catalog_target_fingerprint(directory: Path) -> str | None:
+    relevant_config_names = {
+        "art.ini",
+        "artmd.ini",
+        "rules.ini",
+        "rulesmd.ini",
+    }
+    records: list[tuple[str, str, int, int, int, int, int]] = []
+    try:
+        for path in directory.iterdir():
+            if not path.is_file():
+                continue
+            folded_name = path.name.casefold()
+            if path.suffix.casefold() not in {".mix", ".pal"} and (
+                folded_name not in relevant_config_names
+            ):
+                continue
+            info = path.stat()
+            records.append(
+                (
+                    folded_name,
+                    path.name,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_dev,
+                    info.st_ino,
+                )
+            )
+    except OSError:
+        return None
+    digest = hashlib.sha256()
+    for record in sorted(records):
+        digest.update(json.dumps(record, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+# @arch mix-browser.game-palette-catalog-algorithm-fingerprint utility | en: Fingerprints normalized palette catalog algorithm inputs | zh: 为规范化色盘目录算法输入生成指纹
+def _game_palette_catalog_algorithm_fingerprint() -> str:
+    fingerprint_inputs = {
+        "algorithm": {
+            "version": _GAME_PALETTE_CATALOG_FINGERPRINT_ALGORITHM_VERSION,
+            "config_file_pairs": sorted(_GAME_CONFIG_FILE_PAIRS.items()),
+            "palette_reference_fields": _PALETTE_RESOURCE_REFERENCE_FIELDS,
+            "animation_reference_fields": _ANIMATION_REFERENCE_FIELDS,
+            "unit_context_animation_fields": sorted(_UNIT_CONTEXT_ANIMATION_FIELDS),
+            "theater_suffixes": sorted(
+                (key, value) for key, value in _THEATER_SUFFIXES.items()
+            ),
+            "max_archives": _MAX_GAME_PALETTE_ARCHIVES,
+            "max_nested_mix_depth": 8,
+            "max_palettes": _MAX_GAME_PALETTES,
+            "max_palette_bytes": 64 * 1024,
+            "max_rule_config_bytes": _MAX_GAME_RULE_CONFIG_BYTES,
+        },
+    }
+    canonical = json.dumps(
+        fingerprint_inputs,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 _GAME_PALETTE_CACHE: dict[
-    tuple[str, int],
-    tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]],
+    tuple[str, int, str],
+    GamePaletteCatalog,
 ] = {}
 _GAME_PALETTE_INFLIGHT: dict[
-    tuple[str, int],
-    Future[tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]]],
+    tuple[str, int, str],
+    Future[GamePaletteCatalog],
 ] = {}
 _GAME_PALETTE_GENERATIONS: dict[str, int] = {}
 _GAME_PALETTE_SCHEDULED: set[str] = set()
 _GAME_PALETTE_CACHE_LOCK = RLock()
-_GAME_PALETTE_DISK_CACHE_VERSION = 10
+_GAME_PALETTE_DISK_CACHE_VERSION = 37
+_GAME_PALETTE_CATALOG_FINGERPRINT_ALGORITHM_VERSION = 5
+_GAME_PALETTE_STALE_CACHE_ALLOWED: set[str] = set()
 _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION = 1
-_PALETTE_USE_CATEGORY_DISK_CACHE_VERSION = 1
+_PALETTE_USE_CATEGORY_DISK_CACHE_VERSION = 2
 _GAME_ART_RULE_INDEX_CACHE: dict[
     int,
     tuple[dict[str, dict[str, str]], _GameArtRuleIndex],
@@ -356,6 +852,7 @@ _PALETTE_USE_CATEGORY_ORDER = (
     "terrain",
     "animation",
     "projectile",
+    "loading",
     "interface",
 )
 _DEFAULT_PALETTE_USE_CATEGORIES: dict[str, frozenset[str]] = {
@@ -370,6 +867,116 @@ for _unit_palette, _iso_palette in _THEATER_SUFFIXES.values():
         {"building", "unit"}
     )
     _DEFAULT_PALETTE_USE_CATEGORIES[_iso_palette] = frozenset({"terrain"})
+
+# These named palettes are used by game screens outside the Art resource graph.
+_DEFAULT_PALETTE_USE_CATEGORIES.update(
+    {
+        name: frozenset({"interface"})
+        for name in (
+            "alogo.pal",
+            "ascore.pal",
+            "autologinquery.pal",
+            "buddylist.pal",
+            "dialog.pal",
+            "dialogn.pal",
+            "dialogy.pal",
+            "fsalg.pal",
+            "fsbkgdlg.pal",
+            "fsscrn.pal",
+            "fsslg.pal",
+            "fullfnt3.pal",
+            "gditarget.pal",
+            "gls.pal",
+            "glsmd.pal",
+            "grfxtxt.pal",
+            "loginscreen.pal",
+            "mainbttn.pal",
+            "mnscrnlcoopgamesetup.pal",
+            "mnscrnlcustomizebattle.pal",
+            "mnscrnlcustommatchlobby.pal",
+            "mnscrnlmyinformation.pal",
+            "mpascrn.pal",
+            "mpsscrn.pal",
+            "mpyls.pal",
+            "mpyscrn.pal",
+            "multiplayselection.pal",
+            "newnick2.pal",
+            "nodtarget.pal",
+            "quickmatch.pal",
+            "radar.pal",
+            "radaryuri.pal",
+            "registrationscreen.pal",
+            "rlogo.pal",
+            "shell.pal",
+            "shell2.pal",
+            "sidefnt3.pal",
+            "sscore.pal",
+            "sycrtmd.pal",
+            "uibkgd.pal",
+            "uibkgdy.pal",
+            "wdt.pal",
+            "wdttrgt.pal",
+            "woloptions.pal",
+            "wolsoundoptions.pal",
+            "yrii.pal",
+            "yscore.pal",
+            "yscrbkl.pal",
+            "yscrbksm.pal",
+        )
+    }
+)
+_DEFAULT_PALETTE_USE_CATEGORIES.update(
+    {
+        name: frozenset({"loading"})
+        for name in (
+            "ldscrn.pal",
+            "ldscrna.pal",
+            "ldscrns.pal",
+            "ls800a01.pal",
+            "ls800a02.pal",
+            "ls800a03.pal",
+            "ls800a04.pal",
+            "ls800a05.pal",
+            "ls800a06.pal",
+            "ls800a07.pal",
+            "ls800ca.pal",
+            "ls800cs.pal",
+            "ls800cwa.pal",
+            "ls800cy.pal",
+            "ls800s01.pal",
+            "ls800s02.pal",
+            "ls800s03.pal",
+            "ls800s04.pal",
+            "ls800s05.pal",
+            "ls800s06.pal",
+            "ls800s07.pal",
+            "mpls.pal",
+            "mplsc.pal",
+            "mplsf.pal",
+            "mplsg.pal",
+            "mplsi.pal",
+            "mplsk.pal",
+            "mplsl.pal",
+            "mplsobs.pal",
+            "mplsr.pal",
+            "mplsu.pal",
+            "mplsuk.pal",
+            "spldbr.pal",
+        )
+    }
+)
+_DEFAULT_PALETTE_USE_CATEGORIES.update(
+    {
+        name: frozenset({"building"})
+        for name in (
+            "libdes.pal",
+            "liblun.pal",
+            "libtem.pal",
+            "libubn.pal",
+            "liburb.pal",
+        )
+    }
+)
 
 
 # @arch mix-browser.voxel-preview-model model | en: Holds VXL surface geometry, frame transforms, and per-frame bounds for preview rendering | zh: 保存 VXL 表面几何、逐帧变换及预览范围
@@ -402,7 +1009,7 @@ class EntryPreviewResult:
     details: tuple[str, ...] = ()
     document: DocumentPreviewResult | None = None
     image: QImage | None = None
-    frames: tuple[IndexedFrame, ...] = ()
+    frames: Sequence[IndexedFrame] = ()
     voxel_model: VoxelModel | None = None
     palettes: tuple[PaletteOption, ...] = ()
     palette: PaletteOption | None = None
@@ -414,6 +1021,16 @@ class EntryPreviewResult:
     dat_records: tuple[DatRecord, ...] = ()
     is_shp: bool = False
     preview_notice: str | None = None
+    animation_timing: AnimationTimingRules | None = None
+    animation_timing_context: str = ""
+    animation_game_version: str = "yr"
+    available_game_versions: tuple[str, ...] = ()
+    animation_config_sources: tuple[tuple[str, str], ...] = ()
+    animation_config_contents: tuple[tuple[str, str], ...] = ()
+    animation_config_conflicts: tuple[GameConfigConflict, ...] = ()
+    animation_config_from_index: bool = False
+    shp_frame_segments: tuple[ShpFrameSegment, ...] = ()
+    has_recognized_shp_shadow_layout: bool = False
 
 
 def load_entry_preview(
@@ -426,6 +1043,7 @@ def load_entry_preview(
     community_names_enabled: bool = False,
     palette_library: tuple[PaletteLibraryRule, ...] = (),
     include_game_palettes: bool = True,
+    game_config_version: str = "yr",
     palette_context: tuple[str, ...] = (),
     cancellation_event: _PaletteCancellationSignal = None,
 ) -> EntryPreviewResult:
@@ -441,7 +1059,7 @@ def load_entry_preview(
 
     suffix = Path(entry.name or "").suffix.casefold()
     file_type = (entry.file_type or "").casefold()
-    asset_type = suffix[1:] if suffix in _DIRECT_PREVIEW_SUFFIXES else file_type
+    asset_type = file_type or suffix[1:]
     if asset_type == "mix":
         return EntryPreviewResult(
             "message",
@@ -463,6 +1081,7 @@ def load_entry_preview(
             xcc_names_enabled=xcc_names_enabled,
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
+            game_config_version=game_config_version,
             palette_context=palette_context,
             cancellation_event=cancellation_event,
         )
@@ -473,6 +1092,13 @@ def load_entry_preview(
         )
     if asset_type == "pcx":
         return _load_pcx_preview(archive, entry, cancellation_event)
+    if asset_type.upper() in _IMAGE_PREVIEW_TYPES:
+        return _load_common_image_preview(
+            archive,
+            entry,
+            asset_type,
+            cancellation_event,
+        )
     if asset_type in {"vxl", "hva"}:
         result = _load_vxl_preview(
             archive,
@@ -482,6 +1108,7 @@ def load_entry_preview(
             xcc_names_enabled=xcc_names_enabled,
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
+            game_config_version=game_config_version,
             palette_context=palette_context,
             cancellation_event=cancellation_event,
         )
@@ -556,19 +1183,11 @@ def load_path_preview(
     community_names_enabled: bool = False,
     palette_library: tuple[PaletteLibraryRule, ...] = (),
     include_game_palettes: bool = True,
+    game_config_version: str = "yr",
     palette_context: tuple[str, ...] = (),
     cancellation_event: _PaletteCancellationSignal = None,
 ) -> EntryPreviewResult:
     _check_preview_cancellation(cancellation_event)
-    if not is_previewable_file(path.name):
-        return EntryPreviewResult(
-            "message",
-            message=QCoreApplication.translate(
-                "DocumentPreviewPane",
-                "Document preview is not available for this file type.",
-            ),
-        )
-
     try:
         _check_preview_cancellation(cancellation_event)
         metadata = path.stat()
@@ -586,11 +1205,15 @@ def load_path_preview(
         )
 
     suffix = path.suffix[1:].upper() if path.suffix else ""
-    file_type = (
-        suffix
-        if suffix in _DIRECT_PREVIEW_TYPES
-        else detect_content_type(prefix, metadata.st_size) or suffix
-    )
+    file_type = detect_content_type(prefix, metadata.st_size) or suffix
+    if not is_previewable_file(path.name, file_type):
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "DocumentPreviewPane",
+                "Document preview is not available for this file type.",
+            ),
+        )
     entry = MixEntry(0, 0, metadata.st_size, path.name, file_type=file_type)
     archive = MixArchiveIndex(path, 0, (entry,), 0, metadata.st_size)
     result = load_entry_preview(
@@ -600,6 +1223,7 @@ def load_path_preview(
         palette_theater=palette_theater,
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
+        game_config_version=game_config_version,
         palette_context=palette_context or tuple(path.parent.parts),
         cancellation_event=cancellation_event,
     )
@@ -626,6 +1250,7 @@ def load_path_preview(
             xcc_names_enabled=xcc_names_enabled,
             community_names_enabled=community_names_enabled,
             palette_library=palette_library,
+            game_config_version=game_config_version,
             palette_context=palette_context or tuple(path.parent.parts),
             cancellation_event=cancellation_event,
         )
@@ -674,6 +1299,7 @@ def load_entry_palette_update(
     xcc_names_enabled: bool = True,
     community_names_enabled: bool = False,
     palette_library: tuple[PaletteLibraryRule, ...] = (),
+    game_config_version: str = "yr",
     cancellation_event: Event | None = None,
     palette_context: tuple[str, ...] = (),
 ) -> EntryPreviewResult:
@@ -690,6 +1316,7 @@ def load_entry_palette_update(
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
+        game_config_version=game_config_version,
         cancellation_event=cancellation_event,
         palette_context=palette_context,
     )
@@ -706,6 +1333,7 @@ def load_path_palette_update(
     xcc_names_enabled: bool = True,
     community_names_enabled: bool = False,
     palette_library: tuple[PaletteLibraryRule, ...] = (),
+    game_config_version: str = "yr",
     cancellation_event: Event | None = None,
     palette_context: tuple[str, ...] = (),
 ) -> EntryPreviewResult:
@@ -720,9 +1348,24 @@ def load_path_palette_update(
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
+        game_config_version=game_config_version,
         cancellation_event=cancellation_event,
         palette_context=palette_context or tuple(path.parent.parts),
     )
+
+
+DEFAULT_SHP_SHADOW_COLOR = "#000000"
+SHP_SHADOW_MASK_ALPHA = 128
+
+
+# @arch mix-browser.normalize-shp-shadow-color utility | en: Normalizes a user-selected SHP shadow RGB color | zh: 规范化用户选择的 SHP 阴影 RGB 颜色
+def normalize_shp_shadow_color(value: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    color = QColor(value.strip())
+    if not color.isValid():
+        return None
+    return color.name(QColor.NameFormat.HexRgb)
 
 
 def indexed_frame_image(
@@ -731,6 +1374,7 @@ def indexed_frame_image(
     *,
     transparent_zero: bool = False,
     shadow_mask: bool = False,
+    shadow_color: str = DEFAULT_SHP_SHADOW_COLOR,
 ) -> QImage:
     stride = (frame.width + 3) & ~3
     pixels = bytearray(stride * frame.height)
@@ -746,7 +1390,10 @@ def indexed_frame_image(
     if transparent_zero:
         color_table[0] = QColor(0, 0, 0, 0).rgba()
     if shadow_mask:
-        color_table[1:] = [QColor(0, 0, 0, 128).rgba()] * 255
+        normalized_shadow_color = normalize_shp_shadow_color(shadow_color)
+        mask_color = QColor(normalized_shadow_color or DEFAULT_SHP_SHADOW_COLOR)
+        mask_color.setAlpha(SHP_SHADOW_MASK_ALPHA)
+        color_table[1:] = [mask_color.rgba()] * 255
     image = QImage(
         pixels,
         frame.width,
@@ -755,6 +1402,33 @@ def indexed_frame_image(
         QImage.Format.Format_Indexed8,
     ).copy()
     image.setColorTable(color_table)
+    return image
+
+
+# @arch mix-browser.combine-indexed-shp-shadow utility | en: Composites an SHP frame over its corresponding shadow mask | zh: 将 SHP 帧合成到对应的阴影遮罩上
+def indexed_shp_frame_with_shadow_image(
+    frame: IndexedFrame,
+    shadow: IndexedFrame,
+    palette: PaletteOption,
+    *,
+    transparent_zero: bool = False,
+    shadow_color: str = DEFAULT_SHP_SHADOW_COLOR,
+) -> QImage:
+    image = indexed_frame_image(
+        shadow,
+        palette,
+        transparent_zero=transparent_zero,
+        shadow_mask=True,
+        shadow_color=shadow_color,
+    ).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    frame_image = indexed_frame_image(
+        frame,
+        palette,
+        transparent_zero=transparent_zero,
+    )
+    painter = QPainter(image)
+    painter.drawImage(0, 0, frame_image)
+    painter.end()
     return image
 
 
@@ -936,125 +1610,113 @@ def decode_westwood_palette(data: bytes) -> tuple[tuple[int, int, int], ...]:
 def decode_shp_ts(
     data: bytes,
     cancellation_event: _PaletteCancellationSignal = None,
-) -> tuple[int, int, tuple[IndexedFrame, ...]]:
+) -> tuple[int, int, ShpFrameSequence]:
+    return _decode_shp_ts_source(
+        _ShpDataSource.from_bytes(data),
+        cancellation_event,
+    )
+
+
+def _decode_shp_ts_source(
+    source: _ShpDataSource,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> tuple[int, int, ShpFrameSequence]:
     _check_preview_cancellation(cancellation_event)
-    if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0:
-        raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The file is not a supported TS/RA2 SHP sprite.'))
-    canvas_width, canvas_height, frame_count = struct.unpack_from("<HHH", data, 2)
+    if source.size < 8:
+        raise ValueError(
+            QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The file is not a supported TS/RA2 SHP sprite.",
+            )
+        )
+    header = source.read_range(0, 8, cancellation_event)
+    if struct.unpack_from("<H", header, 0)[0] != 0:
+        raise ValueError(
+            QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The file is not a supported TS/RA2 SHP sprite.",
+            )
+        )
+    canvas_width, canvas_height, frame_count = struct.unpack_from("<HHH", header, 2)
     if (
-        not 1 <= frame_count <= _MAX_SHP_FRAMES
+        frame_count < 1
         or not 1 <= canvas_width <= 8192
         or not 1 <= canvas_height <= 8192
-        or canvas_width * canvas_height * frame_count > _MAX_IMAGE_PIXELS
+        or canvas_width * canvas_height > _MAX_IMAGE_PIXELS
     ):
-        raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The SHP frame table or dimensions exceed the preview limit.'))
+        raise ValueError(
+            QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The SHP frame table or dimensions exceed the preview limit.",
+            )
+        )
     table_end = 8 + frame_count * 24
-    if table_end > len(data):
-        raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The SHP frame table is incomplete.'))
+    if table_end > source.size:
+        raise ValueError(
+            QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The SHP frame table is incomplete.",
+            )
+        )
+    frame_table = source.read_range(8, frame_count * 24, cancellation_event)
 
-    headers: list[tuple[int, int, int, int, int, int]] = []
+    raw_headers: list[tuple[int, int, int, int, int, int, bool]] = []
     for index in range(frame_count):
         _check_preview_cancellation(cancellation_event)
-        offset = 8 + index * 24
-        x, y, width, height = struct.unpack_from("<HHHH", data, offset)
-        compression = data[offset + 8]
-        frame_offset = struct.unpack_from("<I", data, offset + 20)[0]
+        offset = index * 24
+        x, y, width, height = struct.unpack_from("<HHHH", frame_table, offset)
+        compression = frame_table[offset + 8]
+        frame_offset = struct.unpack_from("<I", frame_table, offset + 20)[0]
         empty_frame = width == 0 and height == 0 and frame_offset == 0
         if (
             (compression > 3 and not empty_frame)
             or width > 8192
             or height > 8192
         ):
-            raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The SHP frame header uses unsupported values.'))
-        if frame_offset and not table_end <= frame_offset < len(data):
-            raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A SHP frame offset extends beyond the sprite data.'))
-        headers.append((x, y, width, height, compression, frame_offset))
-
-    sorted_offsets = sorted({header[5] for header in headers if header[5]})
-    next_offsets = {
-        offset: sorted_offsets[index + 1] if index + 1 < len(sorted_offsets) else len(data)
-        for index, offset in enumerate(sorted_offsets)
-    }
-    frames = []
-    total_pixels = 0
-    for x, y, width, height, compression, frame_offset in headers:
-        _check_preview_cancellation(cancellation_event)
-        if not frame_offset or width == 0 or height == 0:
-            frames.append(
-                IndexedFrame(
-                    canvas_width,
-                    canvas_height,
-                    bytes(canvas_width * canvas_height),
-                    is_empty=True,
+            raise ValueError(
+                QCoreApplication.translate(
+                    "EntryPreviewPane",
+                    "The SHP frame header uses unsupported values.",
                 )
             )
-            total_pixels += canvas_width * canvas_height
-            continue
-        total_pixels += canvas_width * canvas_height
-        if total_pixels > _MAX_IMAGE_PIXELS:
-            raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'The SHP animation exceeds the preview memory limit.'))
-        frame_end = next_offsets[frame_offset]
-        frame_data = memoryview(data)[frame_offset:frame_end]
-        frame_pixels = bytearray(width * height)
-        cursor = 0
-        for row in range(height):
-            if row & 0x1F == 0:
-                _check_preview_cancellation(cancellation_event)
-            row_start = row * width
-            if compression in {0, 1}:
-                if cursor + width > len(frame_data):
-                    raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'An uncompressed SHP frame is incomplete.'))
-                frame_pixels[row_start : row_start + width] = frame_data[cursor : cursor + width]
-                cursor += width
-                continue
+        if frame_offset and not table_end <= frame_offset < source.size:
+            raise ValueError(
+                QCoreApplication.translate(
+                    "EntryPreviewPane",
+                    "A SHP frame offset extends beyond the sprite data.",
+                )
+            )
+        raw_headers.append(
+            (x, y, width, height, compression, frame_offset, empty_frame)
+        )
 
-            if cursor + 2 > len(frame_data):
-                raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A compressed SHP scanline header is incomplete.'))
-            scanline_size = struct.unpack_from("<H", frame_data, cursor)[0]
-            cursor += 2
-            encoded_size = scanline_size - 2
-            if encoded_size < 0 or cursor + encoded_size > len(frame_data):
-                raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A compressed SHP scanline exceeds its frame range.'))
-            encoded = frame_data[cursor : cursor + encoded_size]
-            cursor += encoded_size
-            if compression == 2:
-                if len(encoded) != width:
-                    raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A compressed SHP scanline has an unexpected width.'))
-                frame_pixels[row_start : row_start + width] = encoded
-                continue
-
-            output = 0
-            source = 0
-            while source < len(encoded) and output < width:
-                value = encoded[source]
-                source += 1
-                if value == 0:
-                    if source >= len(encoded):
-                        raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A SHP zero-run is incomplete.'))
-                    count = encoded[source]
-                    source += 1
-                    run_length = count or 1
-                    # Pixels beyond the declared scanline are transparent and invisible.
-                    output += min(run_length, width - output)
-                else:
-                    frame_pixels[row_start + output] = value
-                    output += 1
-            if output != width:
-                raise ValueError(QCoreApplication.translate("EntryPreviewPane", 'A compressed SHP scanline does not fill its frame width.'))
-
-        canvas = bytearray(canvas_width * canvas_height)
-        copy_width = max(0, min(width, canvas_width - x))
-        copy_height = max(0, min(height, canvas_height - y))
-        for row in range(copy_height):
-            if row & 0x1F == 0:
-                _check_preview_cancellation(cancellation_event)
-            source_start = row * width
-            target_start = (y + row) * canvas_width + x
-            canvas[target_start : target_start + copy_width] = frame_pixels[
-                source_start : source_start + copy_width
-            ]
-        frames.append(IndexedFrame(canvas_width, canvas_height, bytes(canvas)))
-    return canvas_width, canvas_height, tuple(frames)
+    sorted_offsets = sorted({header[5] for header in raw_headers if header[5]})
+    next_offsets = {
+        offset: (
+            sorted_offsets[index + 1]
+            if index + 1 < len(sorted_offsets)
+            else source.size
+        )
+        for index, offset in enumerate(sorted_offsets)
+    }
+    headers = tuple(
+        _ShpFrameHeader(
+            x,
+            y,
+            width,
+            height,
+            compression,
+            frame_offset,
+            next_offsets.get(frame_offset, source.size),
+            empty_frame,
+        )
+        for x, y, width, height, compression, frame_offset, empty_frame in raw_headers
+    )
+    return (
+        canvas_width,
+        canvas_height,
+        ShpFrameSequence(source, canvas_width, canvas_height, headers),
+    )
 
 
 # @arch mix-browser.hva-decoder utility | en: Decodes bounded HVA frame matrices and named limb sections | zh: 解码受限大小的 HVA 帧矩阵与命名部件区段
@@ -1414,19 +2076,34 @@ def _load_shp_preview(
     xcc_names_enabled: bool,
     community_names_enabled: bool,
     palette_library: tuple[PaletteLibraryRule, ...],
+    game_config_version: str,
     palette_context: tuple[str, ...],
     cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
-    data = _read_preview_mix_entry_bytes(
-        archive,
-        entry,
-        max_bytes=_MAX_IMAGE_BYTES,
-        cancellation_event=cancellation_event,
-    )
-    if data is None:
-        return EntryPreviewResult("message", message=QCoreApplication.translate("EntryPreviewPane", 'The SHP sprite is too large or could not be read.'))
     try:
-        canvas_width, canvas_height, frames = decode_shp_ts(data, cancellation_event)
+        source = _ShpDataSource.from_archive_entry(archive, entry)
+        canvas_width, canvas_height, frames = _decode_shp_ts_source(
+            source,
+            cancellation_event,
+        )
+        frames.get_frame(0, cancellation_event)
+        try:
+            has_recognized_shadow_layout = (
+                _shp_has_recognized_paired_shadow_layout(
+                    frames,
+                    cancellation_event,
+                )
+            )
+        except (OSError, ValueError, struct.error):
+            has_recognized_shadow_layout = False
+    except OSError:
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The SHP sprite is too large or could not be read.",
+            ),
+        )
     except (ValueError, struct.error) as exc:
         return EntryPreviewResult("message", message=str(exc))
     result = EntryPreviewResult(
@@ -1438,6 +2115,7 @@ def _load_shp_preview(
         ),
         frames=frames,
         is_shp=True,
+        has_recognized_shp_shadow_layout=has_recognized_shadow_layout,
     )
     return _add_palette_sources(
         result,
@@ -1448,6 +2126,7 @@ def _load_shp_preview(
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
+        game_config_version=game_config_version,
         palette_context=palette_context,
         cancellation_event=cancellation_event,
     )
@@ -1474,6 +2153,95 @@ def _load_pcx_preview(
         "image",
         details=(
             QCoreApplication.translate("EntryPreviewPane", "PCX image | {0} x {1}").format(width, height),
+        ),
+        image=image,
+    )
+
+
+def _load_common_image_preview(
+    archive: MixArchiveIndex,
+    entry: MixEntry,
+    asset_type: str,
+    cancellation_event: _PaletteCancellationSignal,
+) -> EntryPreviewResult:
+    data = _read_preview_mix_entry_bytes(
+        archive,
+        entry,
+        max_bytes=_MAX_IMAGE_BYTES,
+        cancellation_event=cancellation_event,
+    )
+    if data is None:
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image is too large or could not be read.",
+            ),
+        )
+
+    _check_preview_cancellation(cancellation_event)
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image format is not supported or the image is invalid.",
+            ),
+        )
+    reader = QImageReader(buffer)
+    reader.setAutoTransform(True)
+    if not reader.canRead():
+        buffer.close()
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image format is not supported or the image is invalid.",
+            ),
+        )
+    dimensions = reader.size()
+    if (
+        not dimensions.isValid()
+        or dimensions.width() <= 0
+        or dimensions.height() <= 0
+        or dimensions.width() * dimensions.height() > _MAX_IMAGE_PIXELS
+    ):
+        buffer.close()
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image dimensions exceed the preview limit or are invalid.",
+            ),
+        )
+    image = reader.read()
+    buffer.close()
+    _check_preview_cancellation(cancellation_event)
+    if image.isNull():
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image format is not supported or the image is invalid.",
+            ),
+        )
+    if image.width() * image.height() > _MAX_IMAGE_PIXELS:
+        return EntryPreviewResult(
+            "message",
+            message=QCoreApplication.translate(
+                "EntryPreviewPane",
+                "The image dimensions exceed the preview limit or are invalid.",
+            ),
+        )
+    return EntryPreviewResult(
+        "image",
+        details=(
+            QCoreApplication.translate(
+                "EntryPreviewPane",
+                "{0} image | {1} x {2}",
+            ).format(asset_type.upper(), image.width(), image.height()),
         ),
         image=image,
     )
@@ -1519,6 +2287,7 @@ def _load_vxl_preview(
     xcc_names_enabled: bool,
     community_names_enabled: bool,
     palette_library: tuple[PaletteLibraryRule, ...],
+    game_config_version: str,
     palette_context: tuple[str, ...],
     cancellation_event: _PaletteCancellationSignal,
 ) -> EntryPreviewResult:
@@ -1612,6 +2381,7 @@ def _load_vxl_preview(
         xcc_names_enabled=xcc_names_enabled,
         community_names_enabled=community_names_enabled,
         palette_library=palette_library,
+        game_config_version=game_config_version,
         palette_context=palette_context,
         cancellation_event=cancellation_event,
     )
@@ -1863,11 +2633,10 @@ def _add_palette_sources(
     xcc_names_enabled: bool = True,
     community_names_enabled: bool = False,
     palette_library: tuple[PaletteLibraryRule, ...] = (),
+    game_config_version: str = "yr",
     cancellation_event: Event | Callable[[], bool] | None = None,
     custom_palette_options: tuple[PaletteOption, ...] | None = None,
-    game_palette_catalog: tuple[
-        tuple[PaletteOption, ...], dict[str, dict[str, str]]
-    ] | None = None,
+    game_palette_catalog: GamePaletteCatalog | None = None,
     palette_context: tuple[str, ...] = (),
 ) -> EntryPreviewResult:
     _check_preview_cancellation(cancellation_event)
@@ -1881,15 +2650,37 @@ def _add_palette_sources(
         palettes.extend(_load_archive_palettes(archive, entry, cancellation_event))
     palettes.extend(sibling_palettes)
     art_rules: dict[str, dict[str, str]] = {}
+    game_config = GameConfigVariant({})
+    available_game_versions: tuple[str, ...] = ()
+    resolved_game_version = (
+        game_config_version
+        if game_config_version in {"ra2", "yr"}
+        else "yr"
+    )
+    context_game_version = _game_variant_from_archive_context(palette_context)
+    if context_game_version is not None:
+        resolved_game_version = context_game_version
+    has_game_index = False
     if palette_directory is not None:
         if game_palette_catalog is None:
-            game_palettes, art_rules = _load_game_palette_catalog(
+            game_palette_catalog = _load_game_palette_catalog(
                 palette_directory,
                 cancellation_event=cancellation_event,
             )
-        else:
-            game_palettes, art_rules = game_palette_catalog
-        palettes.extend(game_palettes)
+        palettes.extend(game_palette_catalog.palettes)
+        available_game_versions = game_palette_catalog.available_variants
+        if context_game_version is not None:
+            available_game_versions = tuple(
+                version
+                for version in available_game_versions
+                if version == context_game_version
+            )
+        resolved_game_version = game_palette_catalog.resolve_variant(
+            resolved_game_version
+        )
+        game_config = game_palette_catalog.config_for(resolved_game_version)
+        art_rules = game_config.art_rules
+        has_game_index = True
     gray = _grayscale_palette()
     palettes.append(gray)
 
@@ -1936,16 +2727,81 @@ def _add_palette_sources(
         None,
     )
     rule_index = _get_game_art_rule_index(art_rules)
+    resolved_rules = _rules_for_asset(
+        entry.name or "",
+        art_rules,
+        rule_index=rule_index,
+    )
+    entry_stem = Path(entry.name or "").stem.casefold()
+    segment_map = game_config.shp_segments or {}
+    shp_frame_segments = segment_map.get(entry_stem, ())
+    if not result.is_shp:
+        shp_frame_segments = ()
+    else:
+        shp_frame_segments = tuple(
+            replace(
+                segment,
+                exclude_shadow_frames=(
+                    result.has_recognized_shp_shadow_layout
+                ),
+                openings=tuple(
+                    replace(
+                        opening,
+                        exclude_shadow_frames=(
+                            result.has_recognized_shp_shadow_layout
+                        ),
+                    )
+                    for opening in segment.openings
+                ),
+            )
+            for segment in shp_frame_segments
+        )
+    conflict_map = game_config.timing_conflicts or {}
+    timing_conflicts = conflict_map.get(entry_stem, ())
+    if not timing_conflicts:
+        family_stem = _animation_palette_family_stem(entry_stem)
+        timing_conflicts = conflict_map.get(family_stem, ())
+    asset_kind = resolved_rules.get("_asset_kind")
+    playback_kind = resolved_rules.get("_playback_kind")
+    timing_context = (
+        playback_kind
+        if playback_kind in {"particle", "ambiguous"}
+        else ""
+    )
+    has_animation_ranges = any(
+        field in resolved_rules
+        for field in ("start", "end", "loopstart", "loopend")
+    )
+    is_animation_art = not timing_context and (
+        playback_kind == "animation"
+        or asset_kind == "animation"
+        or (asset_kind is None and has_animation_ranges)
+    )
+    animation_timing = (
+        parse_animation_timing_rules(
+            resolved_rules.get("rate"),
+            resolved_rules.get("randomrate"),
+            resolved_rules.get("normalized"),
+        )
+        if result.is_shp and is_animation_art and not timing_conflicts
+        else None
+    )
+    config_sources = (
+        (("Rules", game_config.rules_source), ("Art", game_config.art_source))
+        if has_game_index
+        else ()
+    )
+    config_contents = (
+        (("Rules", game_config.rules_text), ("Art", game_config.art_text))
+        if has_game_index
+        else ()
+    )
     preferred_names = _preferred_palette_names(
         entry.name or "",
         art_rules,
         palette_theater=palette_theater,
         asset_type=entry.file_type or Path(entry.name or "").suffix.lstrip("."),
-        resolved_rules=_rules_for_asset(
-            entry.name or "",
-            art_rules,
-            rule_index=rule_index,
-        ),
+        resolved_rules=resolved_rules,
         resolved_linked_names=rule_index.linked_palettes.get(
             Path(entry.name or "").stem.casefold(),
             (),
@@ -1962,6 +2818,13 @@ def _add_palette_sources(
             palette.colors if palette.group == "local" else (),
         ),
     )
+    # Keep both RA2 and YR candidates available.  The selected game variant
+    # only breaks ties between palettes with the same basename; it must not
+    # remove cross-version palettes from prefix, family, or rule matching.
+    automatic_palettes = _prioritize_same_name_game_variant(
+        ordered,
+        context_game_version,
+    )
 
     game_rule_palette = None
     for preferred_name in preferred_names:
@@ -1969,7 +2832,7 @@ def _add_palette_sources(
             game_rule_palette = next(
                 (
                     palette
-                    for palette in ordered
+                    for palette in automatic_palettes
                     if palette.group == source_group
                     and _palette_basename_matches(palette.name, preferred_name)
                 ),
@@ -1983,6 +2846,7 @@ def _add_palette_sources(
     contextual_names = _contextual_palette_names(
         entry.name or "",
         selectable_palettes,
+        game_variant=context_game_version,
         shp_dimensions=(
             result.frames[0].width,
             result.frames[0].height,
@@ -2003,7 +2867,7 @@ def _add_palette_sources(
             inferred_palette = next(
                 (
                     palette
-                    for palette in ordered
+                    for palette in automatic_palettes
                     if palette.group == source_group
                     and palette.name.casefold() == contextual_name.casefold()
                 ),
@@ -2037,12 +2901,30 @@ def _add_palette_sources(
             ),
             palettes=tuple(ordered),
             default_palette_index=default_palette_index,
+            animation_timing=animation_timing,
+            animation_timing_context=timing_context,
+            animation_game_version=resolved_game_version,
+            available_game_versions=available_game_versions,
+            animation_config_sources=config_sources,
+            animation_config_contents=config_contents,
+            animation_config_conflicts=timing_conflicts,
+            animation_config_from_index=has_game_index,
+            shp_frame_segments=shp_frame_segments,
         )
     return replace(
         result,
         message=None,
         palettes=tuple(ordered),
         default_palette_index=default_palette_index,
+        animation_timing=animation_timing,
+        animation_timing_context=timing_context,
+        animation_game_version=resolved_game_version,
+        available_game_versions=available_game_versions,
+        animation_config_sources=config_sources,
+        animation_config_contents=config_contents,
+        animation_config_conflicts=timing_conflicts,
+        animation_config_from_index=has_game_index,
+        shp_frame_segments=shp_frame_segments,
     )
 
 
@@ -2065,13 +2947,11 @@ class FallbackPaletteClassifier:
         self._palette_library = palette_library
         self._custom_palettes = _load_palette_library(palette_library)
         self._cancellation_requested = cancellation_requested
-        self._game_palette_catalog: tuple[
-            tuple[PaletteOption, ...], dict[str, dict[str, str]]
-        ] | None = None
+        self._game_palette_catalog: GamePaletteCatalog | None = None
         self._game_palette_names: set[str] = set()
         self._game_palette_exact_stems: set[str] = set()
         self._game_palette_prefix_stems: tuple[str, ...] = ()
-        self._game_palette_fuzzy_stems: tuple[str, ...] = ()
+        self._game_palette_family_stems: tuple[str, ...] = ()
         self._game_art_rules: dict[str, dict[str, str]] = {}
         self._art_rule_reference_index: dict[str, tuple[dict[str, str], ...]] = {}
         self._art_rule_variant_index: dict[
@@ -2086,7 +2966,7 @@ class FallbackPaletteClassifier:
         ] = {}
         self._directory_palettes: dict[str, tuple[PaletteOption, ...]] = {}
         self._decision_cache: dict[tuple[str, ...], bool | None] = {}
-        self._similarity_cache: dict[str, bool] = {}
+        self._palette_family_cache: dict[str, bool] = {}
         self._compiled_custom_patterns = tuple(
             compiled
             for palette in self._custom_palettes
@@ -2188,7 +3068,7 @@ class FallbackPaletteClassifier:
                         for palette_stem in self._game_palette_prefix_stems
                     ):
                         result = False
-                    elif self._similar_game_palette_exists(asset_stem):
+                    elif self._game_palette_family_exists(asset_stem):
                         result = False
                     elif (
                         "cameo.pal" in self._game_palette_names
@@ -2207,7 +3087,7 @@ class FallbackPaletteClassifier:
     def _ensure_game_palette_indexes(self) -> None:
         if self._game_palette_catalog is None:
             if self._palette_directory is None:
-                self._game_palette_catalog = ((), {})
+                self._game_palette_catalog = GamePaletteCatalog((), {})
             else:
                 self._game_palette_catalog = _load_game_palette_catalog(
                     self._palette_directory,
@@ -2217,7 +3097,10 @@ class FallbackPaletteClassifier:
         if self._game_indexes_ready:
             return
 
-        palettes, self._game_art_rules = self._game_palette_catalog
+        palettes = self._game_palette_catalog.palettes
+        self._game_art_rules = self._game_palette_catalog.config_for(
+            self._game_palette_catalog.default_variant
+        ).art_rules
         contextual_palettes = [
             palette
             for palette in palettes
@@ -2239,7 +3122,7 @@ class FallbackPaletteClassifier:
                 }
             )
         )
-        self._game_palette_fuzzy_stems = tuple(
+        self._game_palette_family_stems = tuple(
             sorted(
                 {
                     Path(palette.name).stem.casefold()
@@ -2364,18 +3247,16 @@ class FallbackPaletteClassifier:
             linked.extend(_palette_value_names(sidebar_palette, "tem"))
         return tuple(dict.fromkeys(linked))
 
-    def _similar_game_palette_exists(self, asset_stem: str) -> bool:
-        cache = self._similarity_cache
+    def _game_palette_family_exists(self, asset_stem: str) -> bool:
+        cache = self._palette_family_cache
         if asset_stem in cache:
             return cache[asset_stem]
-        for palette_stem in self._game_palette_fuzzy_stems:
+        for palette_stem in self._game_palette_family_stems:
             self._check_cancelled()
-            if SequenceMatcher(
-                None,
-                asset_stem,
-                palette_stem,
-                autojunk=False,
-            ).ratio() > _MIN_PALETTE_NAME_SIMILARITY:
+            if (
+                _common_prefix_length(asset_stem, palette_stem)
+                >= _MIN_PALETTE_FAMILY_PREFIX_LENGTH
+            ):
                 cache[asset_stem] = True
                 return True
         cache[asset_stem] = False
@@ -2434,6 +3315,75 @@ def game_palette_catalog_directory_key(directory: Path) -> str:
 def _palette_catalog_cache_path(directory_key: str) -> Path:
     digest = hashlib.sha256(directory_key.encode("utf-8")).hexdigest()
     return user_data_directory() / "cache" / "palette-catalog" / f"{digest}.json"
+
+
+# @arch mix-browser.game-palette-catalog-cache-format-expired utility | en: Detects a missing, damaged, or incompatible game palette cache format | zh: 检测游戏色盘缓存格式缺失、损坏或不兼容
+def _game_palette_catalog_cache_format_requires_confirmation(
+    directory: Path,
+) -> bool:
+    directory_key = game_palette_catalog_directory_key(directory)
+    cache_path = _palette_catalog_cache_path(directory_key)
+    if not cache_path.exists():
+        return False
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True
+    return (
+        not isinstance(payload, dict)
+        or payload.get("directory") != directory_key
+        or payload.get("version") != _GAME_PALETTE_DISK_CACHE_VERSION
+    )
+
+
+# @arch mix-browser.game-palette-catalog-cache-expired utility | en: Detects a game palette cache that needs an explicit rebuild decision | zh: 检测需要用户明确决定是否重建的游戏色盘缓存
+def game_palette_catalog_cache_requires_confirmation(
+    directory: Path,
+    *,
+    target_fingerprint: str | None = None,
+    algorithm_fingerprint: str | None = None,
+) -> bool:
+    if _game_palette_catalog_cache_format_requires_confirmation(directory):
+        return True
+    directory_key = game_palette_catalog_directory_key(directory)
+    cache_path = _palette_catalog_cache_path(directory_key)
+    if not cache_path.exists():
+        return False
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True
+    if (
+        not isinstance(payload, dict)
+        or payload.get("directory") != directory_key
+        or payload.get("version") != _GAME_PALETTE_DISK_CACHE_VERSION
+    ):
+        return True
+    if target_fingerprint is None:
+        target_fingerprint = _game_palette_catalog_target_fingerprint(directory)
+    if algorithm_fingerprint is None:
+        algorithm_fingerprint = _game_palette_catalog_algorithm_fingerprint()
+    return (
+        target_fingerprint is None
+        or payload.get("target_fingerprint") != target_fingerprint
+        or payload.get("algorithm_fingerprint") != algorithm_fingerprint
+    )
+
+
+def allow_game_palette_catalog_stale_read(directory: Path) -> None:
+    directory_key = game_palette_catalog_directory_key(directory)
+    with _GAME_PALETTE_CACHE_LOCK:
+        _GAME_PALETTE_STALE_CACHE_ALLOWED.add(directory_key)
+        _GAME_PALETTE_GENERATIONS[directory_key] = (
+            _GAME_PALETTE_GENERATIONS.get(directory_key, 0) + 1
+        )
+        for cache_key in tuple(_GAME_PALETTE_CACHE):
+            if cache_key[0] == directory_key:
+                del _GAME_PALETTE_CACHE[cache_key]
+
+
+class GamePaletteCatalogCacheExpiredError(RuntimeError):
+    pass
 
 
 def _parse_persisted_palette_use_categories(
@@ -2576,22 +3526,52 @@ def _serialize_game_art_rule_index(
 
 def _read_persisted_palette_catalog(
     directory_key: str,
+    target_fingerprint: str | None,
+    algorithm_fingerprint: str,
+    *,
+    allow_stale_read: bool = False,
 ) -> tuple[
-    tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]],
+    GamePaletteCatalog,
     bool,
 ] | None:
     cache_path = _palette_catalog_cache_path(directory_key)
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        cache_version = int(payload["version"])
         if (
-            not isinstance(payload, dict)
-            or payload.get("version") != _GAME_PALETTE_DISK_CACHE_VERSION
+            cache_version
+            not in {*range(21, 37), _GAME_PALETTE_DISK_CACHE_VERSION}
             or payload.get("directory") != directory_key
+            or (
+                cache_version == _GAME_PALETTE_DISK_CACHE_VERSION
+                and not allow_stale_read
+                and (
+                    target_fingerprint is None
+                    or payload.get("target_fingerprint") != target_fingerprint
+                    or payload.get("algorithm_fingerprint") != algorithm_fingerprint
+                )
+            )
+            or (
+                cache_version != _GAME_PALETTE_DISK_CACHE_VERSION
+                and not allow_stale_read
+            )
         ):
             return None
+        legacy_segment_schema = (
+            cache_version < 21
+        )
+        has_segment_timing = cache_version >= 22
+        has_timing_sources = cache_version >= 23
+        has_cycle_timing = cache_version >= 24
+        has_loop_counts = cache_version >= 33
+        has_config_text = cache_version >= 35
+        has_segment_total_duration = cache_version >= 36
+        has_segment_shadow_policy = cache_version >= 37
         raw_palettes = payload["palettes"]
-        raw_rules = payload["art_rules"]
-        if not isinstance(raw_palettes, list) or not isinstance(raw_rules, dict):
+        raw_variants = payload["variants"]
+        if not isinstance(raw_palettes, list) or not isinstance(raw_variants, dict):
             return None
         palettes = []
         for item in raw_palettes:
@@ -2617,43 +3597,340 @@ def _read_persisted_palette_catalog(
                     str(item.get("asset_pattern", "")),
                 )
             )
-        rules = {
-            str(section): {
-                str(field): str(value)
-                for field, value in fields.items()
+        variants: dict[str, GameConfigVariant] = {}
+        needs_update = False
+        for variant, raw_config in raw_variants.items():
+            if variant not in {"ra2", "yr"} or not isinstance(raw_config, dict):
+                continue
+            raw_rules = raw_config.get("art_rules")
+            if not isinstance(raw_rules, dict):
+                return None
+            rules = {
+                str(section): {
+                    str(field): str(value)
+                    for field, value in fields.items()
+                }
+                for section, fields in raw_rules.items()
+                if isinstance(fields, dict)
             }
-            for section, fields in raw_rules.items()
-            if isinstance(fields, dict)
-        }
-        rule_index_cached = False
-        use_categories_cached = False
-        if (
-            rules
-            and payload.get("game_art_rule_index_version")
-            == _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
-        ):
-            rule_index = _parse_persisted_game_art_rule_index(
-                payload.get("game_art_rule_index"),
+            raw_conflicts = raw_config.get("timing_conflicts", {})
+            if not isinstance(raw_conflicts, dict):
+                return None
+            conflicts: dict[str, tuple[GameConfigConflict, ...]] = {}
+            for stem, records in raw_conflicts.items():
+                if not isinstance(records, list):
+                    return None
+                parsed_records = []
+                for record in records:
+                    if not isinstance(record, list) or len(record) != 4:
+                        return None
+                    parsed_records.append(
+                        GameConfigConflict(
+                            str(record[0]),
+                            str(record[1]),
+                            str(record[2]),
+                            str(record[3]),
+                        )
+                    )
+                conflicts[str(stem)] = tuple(parsed_records)
+
+            raw_segments = raw_config.get("shp_segments")
+            if not isinstance(raw_segments, dict):
+                return None
+            segments: dict[str, tuple[ShpFrameSegment, ...]] = {}
+            for stem, records in raw_segments.items():
+                if not isinstance(stem, str) or not isinstance(records, list):
+                    return None
+                parsed_segments = []
+                for record in records:
+                    if (
+                        not isinstance(record, list)
+                        or len(record)
+                        != (
+                            18
+                            if has_segment_shadow_policy
+                            else 17
+                            if has_segment_total_duration
+                            else 7
+                            if legacy_segment_schema
+                            else 16
+                            if has_cycle_timing and has_loop_counts
+                            else 15
+                            if has_cycle_timing
+                            else 13
+                            if has_timing_sources
+                            else 10
+                            if has_segment_timing
+                            else 8
+                        )
+                        or not isinstance(record[0], str)
+                        or any(
+                            not isinstance(record[index], int)
+                            or isinstance(record[index], bool)
+                            for index in range(1, 5)
+                        )
+                        or not isinstance(record[5], str)
+                        or not isinstance(record[6], str)
+                        or (
+                            not legacy_segment_schema
+                            and not isinstance(record[7], list)
+                        )
+                        or (
+                            has_segment_timing
+                            and (
+                                record[8] is not None
+                                and (
+                                    not isinstance(record[8], int)
+                                    or isinstance(record[8], bool)
+                                    or record[8] < 0
+                                )
+                                or not isinstance(record[9], bool)
+                            )
+                        )
+                        or (
+                            has_cycle_timing
+                            and (
+                                record[13] is not None
+                                and (
+                                    not isinstance(record[13], int)
+                                    or isinstance(record[13], bool)
+                                    or record[13] <= 0
+                                )
+                                or not isinstance(record[14], str)
+                            )
+                        )
+                        or (
+                            has_loop_counts
+                            and (
+                                record[15] is not None
+                                and (
+                                    not isinstance(record[15], int)
+                                    or isinstance(record[15], bool)
+                                )
+                            )
+                        )
+                        or (
+                            has_segment_total_duration
+                            and record[16] is not None
+                            and not isinstance(record[16], str)
+                        )
+                        or (
+                            has_segment_shadow_policy
+                            and not isinstance(record[17], bool)
+                        )
+                    ):
+                        return None
+                    (
+                        name,
+                        start,
+                        count,
+                        facing_step,
+                        facing_count,
+                        section,
+                        key,
+                    ) = record[:7]
+                    if (
+                        start < 0
+                        or count == 0
+                        or count < -1
+                        or facing_step < 0
+                        or facing_count < 1
+                        or facing_count > 64
+                    ):
+                        return None
+                    openings = []
+                    raw_openings = [] if legacy_segment_schema else record[7]
+                    for opening in raw_openings:
+                        if (
+                            not isinstance(opening, list)
+                            or len(opening)
+                            != (
+                                17
+                                if has_segment_shadow_policy
+                                else 16
+                                if has_segment_total_duration
+                                else 15
+                                if has_cycle_timing and has_loop_counts
+                                else 14
+                                if has_cycle_timing
+                                else 12
+                                if has_timing_sources
+                                else 9
+                                if has_segment_timing
+                                else 7
+                            )
+                            or not isinstance(opening[0], str)
+                            or any(
+                                not isinstance(opening[index], int)
+                                or isinstance(opening[index], bool)
+                                for index in range(1, 5)
+                            )
+                            or not isinstance(opening[5], str)
+                            or not isinstance(opening[6], str)
+                            or (
+                                has_segment_timing
+                                and (
+                                    opening[7] is not None
+                                    and (
+                                        not isinstance(opening[7], int)
+                                        or isinstance(opening[7], bool)
+                                        or opening[7] < 0
+                                    )
+                                    or not isinstance(opening[8], bool)
+                                )
+                            )
+                            or (
+                                has_cycle_timing
+                                and (
+                                    opening[12] is not None
+                                    and (
+                                        not isinstance(opening[12], int)
+                                        or isinstance(opening[12], bool)
+                                        or opening[12] <= 0
+                                    )
+                                    or not isinstance(opening[13], str)
+                                )
+                            )
+                            or (
+                                has_loop_counts
+                                and (
+                                    opening[14] is not None
+                                    and (
+                                        not isinstance(opening[14], int)
+                                        or isinstance(opening[14], bool)
+                                    )
+                                )
+                            )
+                            or (
+                                has_segment_total_duration
+                                and opening[15] is not None
+                                and not isinstance(opening[15], str)
+                            )
+                            or (
+                                has_segment_shadow_policy
+                                and not isinstance(opening[16], bool)
+                            )
+                        ):
+                            return None
+                        (
+                            opening_name,
+                            opening_start,
+                            opening_count,
+                            opening_facing_step,
+                            opening_facing_count,
+                            opening_section,
+                            opening_key,
+                        ) = opening[:7]
+                        if (
+                            opening_start < 0
+                            or opening_count <= 0
+                            or opening_facing_step < 0
+                            or not 1 <= opening_facing_count <= 64
+                        ):
+                            return None
+                        openings.append(
+                            ShpFrameSegmentOpening(
+                                opening_name,
+                                opening_start,
+                                opening_count,
+                                opening_facing_step,
+                                opening_facing_count,
+                                opening_section,
+                                opening_key,
+                                opening[7] if has_segment_timing else None,
+                                opening[8] if has_segment_timing else False,
+                                str(opening[9]) if has_timing_sources else (
+                                    "infantry-sequence"
+                                    if has_segment_timing and opening[7] is not None
+                                    else ""
+                                ),
+                                str(opening[10]) if has_timing_sources else "",
+                                str(opening[11]) if has_timing_sources else "",
+                                opening[12] if has_cycle_timing else None,
+                                str(opening[13]) if has_cycle_timing else "",
+                                opening[14] if has_loop_counts else None,
+                                Fraction(opening[15])
+                                if has_segment_total_duration
+                                and opening[15] is not None
+                                else None,
+                                opening[16]
+                                if has_segment_shadow_policy
+                                else False,
+                            )
+                        )
+                    parsed_segments.append(
+                        ShpFrameSegment(
+                            name,
+                            start,
+                            count,
+                            facing_step,
+                            facing_count,
+                            section,
+                            key,
+                            tuple(openings),
+                            record[8] if has_segment_timing else None,
+                            record[9] if has_segment_timing else False,
+                            str(record[10]) if has_timing_sources else (
+                                "infantry-sequence"
+                                if has_segment_timing and record[8] is not None
+                                else ""
+                            ),
+                            str(record[11]) if has_timing_sources else "",
+                            str(record[12]) if has_timing_sources else "",
+                            record[13] if has_cycle_timing else None,
+                            str(record[14]) if has_cycle_timing else "",
+                            record[15] if has_loop_counts else None,
+                            Fraction(record[16])
+                            if has_segment_total_duration
+                            and record[16] is not None
+                            else None,
+                            record[17]
+                            if has_segment_shadow_policy
+                            else False,
+                        )
+                    )
+                segments[stem] = tuple(parsed_segments)
+
+            rule_index_cached = False
+            use_categories_cached = False
+            if (
+                rules
+                and raw_config.get("game_art_rule_index_version")
+                == _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
+            ):
+                rule_index = _parse_persisted_game_art_rule_index(
+                    raw_config.get("game_art_rule_index"),
+                    rules,
+                )
+                if rule_index is not None:
+                    _cache_game_art_rule_index(rules, rule_index)
+                    rule_index_cached = True
+            if (
+                rules
+                and raw_config.get("palette_use_categories_version")
+                == _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION
+            ):
+                use_categories = _parse_persisted_palette_use_categories(
+                    raw_config.get("palette_use_categories")
+                )
+                if use_categories is not None:
+                    _cache_palette_use_categories(rules, use_categories)
+                    use_categories_cached = True
+            needs_update = needs_update or bool(rules) and not (
+                rule_index_cached and use_categories_cached
+            )
+            if legacy_segment_schema:
+                needs_update = False
+            variants[variant] = GameConfigVariant(
                 rules,
+                str(raw_config.get("rules_source", "")),
+                str(raw_config.get("art_source", "")),
+                conflicts,
+                segments,
+                str(raw_config.get("rules_text", "")) if has_config_text else "",
+                str(raw_config.get("art_text", "")) if has_config_text else "",
             )
-            if rule_index is not None:
-                _cache_game_art_rule_index(rules, rule_index)
-                rule_index_cached = True
-        if (
-            rules
-            and payload.get("palette_use_categories_version")
-            == _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION
-        ):
-            use_categories = _parse_persisted_palette_use_categories(
-                payload.get("palette_use_categories")
-            )
-            if use_categories is not None:
-                _cache_palette_use_categories(rules, use_categories)
-                use_categories_cached = True
-        catalog = (tuple(palettes), rules)
-        needs_update = bool(rules) and not (
-            rule_index_cached and use_categories_cached
-        )
+        catalog = GamePaletteCatalog(tuple(palettes), variants)
         return catalog, needs_update
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -2661,15 +3938,16 @@ def _read_persisted_palette_catalog(
 
 def _write_persisted_palette_catalog(
     directory_key: str,
-    catalog: tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]],
-    persisted_rule_index: dict[str, object] | None,
-    use_categories: dict[str, tuple[str, ...]],
+    catalog: GamePaletteCatalog,
+    target_fingerprint: str,
+    algorithm_fingerprint: str,
 ) -> None:
     cache_path = _palette_catalog_cache_path(directory_key)
-    palettes, art_rules = catalog
     payload = {
         "version": _GAME_PALETTE_DISK_CACHE_VERSION,
         "directory": directory_key,
+        "target_fingerprint": target_fingerprint,
+        "algorithm_fingerprint": algorithm_fingerprint,
         "palettes": [
             {
                 "name": palette.name,
@@ -2679,17 +3957,100 @@ def _write_persisted_palette_catalog(
                 "group": palette.group,
                 "asset_pattern": palette.asset_pattern,
             }
-            for palette in palettes
+            for palette in catalog.palettes
         ],
-        "art_rules": art_rules,
-        "palette_use_categories_version": _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION,
-        "palette_use_categories": use_categories,
+        "variants": {},
     }
-    if persisted_rule_index is not None:
-        payload["game_art_rule_index_version"] = (
-            _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
+    for variant, config in catalog.variants.items():
+        raw_config: dict[str, object] = {
+            "art_rules": config.art_rules,
+            "rules_source": config.rules_source,
+            "art_source": config.art_source,
+            "rules_text": config.rules_text,
+            "art_text": config.art_text,
+            "timing_conflicts": {
+                stem: [
+                    [
+                        conflict.config_kind,
+                        conflict.conflict_kind,
+                        conflict.section,
+                        conflict.key,
+                    ]
+                    for conflict in conflicts
+                ]
+                for stem, conflicts in (config.timing_conflicts or {}).items()
+            },
+            "shp_segments": {
+                stem: [
+                    [
+                        segment.name,
+                        segment.start_frame,
+                        segment.frame_count,
+                        segment.facing_frame_step,
+                        segment.facing_count,
+                        segment.source_section,
+                        segment.source_key,
+                        [
+                            [
+                                opening.name,
+                                opening.start_frame,
+                                opening.frame_count,
+                                opening.facing_frame_step,
+                                opening.facing_count,
+                                opening.source_section,
+                                opening.source_key,
+                                opening.frame_delay_ticks,
+                                opening.frame_delay_normalized,
+                                opening.timing_kind,
+                                opening.timing_source_section,
+                                opening.timing_source_key,
+                                opening.cycle_interval_ticks,
+                                opening.cycle_group,
+                                opening.loop_count,
+                                (
+                                    str(opening.total_duration_ticks)
+                                    if opening.total_duration_ticks is not None
+                                    else None
+                                ),
+                                opening.exclude_shadow_frames,
+                            ]
+                            for opening in segment.openings
+                        ],
+                        segment.frame_delay_ticks,
+                        segment.frame_delay_normalized,
+                        segment.timing_kind,
+                        segment.timing_source_section,
+                        segment.timing_source_key,
+                        segment.cycle_interval_ticks,
+                        segment.cycle_group,
+                        segment.loop_count,
+                        (
+                            str(segment.total_duration_ticks)
+                            if segment.total_duration_ticks is not None
+                            else None
+                        ),
+                        segment.exclude_shadow_frames,
+                    ]
+                    for segment in segments
+                ]
+                for stem, segments in (config.shp_segments or {}).items()
+            },
+            "palette_use_categories_version": (
+                _PALETTE_USE_CATEGORY_DISK_CACHE_VERSION
+            ),
+            "palette_use_categories": _palette_use_categories(config.art_rules),
+        }
+        rule_index = _get_game_art_rule_index(config.art_rules)
+        persisted_rule_index = _serialize_game_art_rule_index(
+            rule_index,
+            config.art_rules,
         )
-        payload["game_art_rule_index"] = persisted_rule_index
+        if persisted_rule_index is not None:
+            raw_config["game_art_rule_index_version"] = (
+                _GAME_ART_RULE_INDEX_DISK_CACHE_VERSION
+            )
+            raw_config["game_art_rule_index"] = persisted_rule_index
+        payload["variants"][variant] = raw_config
     temporary_path: Path | None = None
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2704,7 +4065,12 @@ def _write_persisted_palette_catalog(
             temporary_path = Path(temporary_file.name)
             json.dump(payload, temporary_file, separators=(",", ":"))
         os.replace(temporary_path, cache_path)
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as exc:
+        _LOGGER.warning(
+            "Could not persist the game palette catalog cache at %s: %s",
+            cache_path,
+            exc,
+        )
         if temporary_path is not None:
             try:
                 temporary_path.unlink(missing_ok=True)
@@ -2716,10 +4082,9 @@ def game_palette_catalog_is_ready_or_loading(directory: Path) -> bool:
     directory_key = game_palette_catalog_directory_key(directory)
     with _GAME_PALETTE_CACHE_LOCK:
         generation = _GAME_PALETTE_GENERATIONS.get(directory_key, 0)
-        cache_key = (directory_key, generation)
         return (
-            cache_key in _GAME_PALETTE_CACHE
-            or cache_key in _GAME_PALETTE_INFLIGHT
+            any(key[:2] == (directory_key, generation) for key in _GAME_PALETTE_CACHE)
+            or any(key[:2] == (directory_key, generation) for key in _GAME_PALETTE_INFLIGHT)
             or directory_key in _GAME_PALETTE_SCHEDULED
         )
 
@@ -2728,10 +4093,9 @@ def mark_game_palette_catalog_scheduled(directory: Path) -> None:
     directory_key = game_palette_catalog_directory_key(directory)
     with _GAME_PALETTE_CACHE_LOCK:
         generation = _GAME_PALETTE_GENERATIONS.get(directory_key, 0)
-        cache_key = (directory_key, generation)
         if (
-            cache_key not in _GAME_PALETTE_CACHE
-            and cache_key not in _GAME_PALETTE_INFLIGHT
+            not any(key[:2] == (directory_key, generation) for key in _GAME_PALETTE_CACHE)
+            and not any(key[:2] == (directory_key, generation) for key in _GAME_PALETTE_INFLIGHT)
         ):
             _GAME_PALETTE_SCHEDULED.add(directory_key)
 
@@ -2759,19 +4123,56 @@ def _load_game_palette_catalog(
     *,
     cancellation_event: _PaletteCancellationSignal = None,
     scan_cancellation_event: _PaletteCancellationSignal = None,
-    scan_started: Callable[[], None] | None = None,
+    target_fingerprint: str | None = None,
+    algorithm_fingerprint: str | None = None,
     use_persisted_cache: bool = True,
-) -> tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]]:
+    on_loading_started: Callable[[], None] | None = None,
+) -> GamePaletteCatalog:
     _check_palette_cancellation(cancellation_event)
     normalized_directory = _normalized_palette_directory(directory)
     directory_key = game_palette_catalog_directory_key(directory)
+    if target_fingerprint is None:
+        target_fingerprint = _game_palette_catalog_target_fingerprint(
+            normalized_directory
+        )
+    if algorithm_fingerprint is None:
+        algorithm_fingerprint = _game_palette_catalog_algorithm_fingerprint()
     with _GAME_PALETTE_CACHE_LOCK:
         _check_palette_cancellation(cancellation_event)
         generation = _GAME_PALETTE_GENERATIONS.get(directory_key, 0)
-        cache_key = (directory_key, generation)
+        cache_key = (directory_key, generation, target_fingerprint or "")
+        cached = _GAME_PALETTE_CACHE.get(cache_key)
+    if cached is not None:
+        for config in cached.variants.values():
+            _get_game_art_rule_index(config.art_rules)
+        return cached
+
+    with _GAME_PALETTE_CACHE_LOCK:
+        stale_cache_was_accepted = (
+            directory_key in _GAME_PALETTE_STALE_CACHE_ALLOWED
+        )
+    cache_requires_confirmation = (
+        use_persisted_cache
+        and game_palette_catalog_cache_requires_confirmation(
+            directory,
+            target_fingerprint=target_fingerprint,
+            algorithm_fingerprint=algorithm_fingerprint,
+        )
+    )
+    stale_cache_read_only = (
+        cache_requires_confirmation and stale_cache_was_accepted
+    )
+    if cache_requires_confirmation and not stale_cache_read_only:
+        return GamePaletteCatalog((), {})
+
+    with _GAME_PALETTE_CACHE_LOCK:
+        _check_palette_cancellation(cancellation_event)
+        generation = _GAME_PALETTE_GENERATIONS.get(directory_key, 0)
+        cache_key = (directory_key, generation, target_fingerprint or "")
         cached = _GAME_PALETTE_CACHE.get(cache_key)
         if cached is not None:
-            _get_game_art_rule_index(cached[1])
+            for config in cached.variants.values():
+                _get_game_art_rule_index(config.art_rules)
             return cached
         pending = _GAME_PALETTE_INFLIGHT.get(cache_key)
         owns_scan = pending is None
@@ -2782,35 +4183,50 @@ def _load_game_palette_catalog(
     if owns_scan:
         try:
             persisted_catalog = (
-                _read_persisted_palette_catalog(directory_key)
+                _read_persisted_palette_catalog(
+                    directory_key,
+                    target_fingerprint,
+                    algorithm_fingerprint,
+                    allow_stale_read=stale_cache_read_only,
+                )
                 if use_persisted_cache
                 else None
             )
+            loading_required = (
+                persisted_catalog is None and not stale_cache_read_only
+            )
+            if persisted_catalog is not None:
+                loading_required = persisted_catalog[1]
+            if loading_required and on_loading_started is not None:
+                on_loading_started()
             if persisted_catalog is None:
-                persisted_snapshot_needs_update = True
-                # Palette discovery stays independent of the UI's name-source filters.
-                if normalized_directory.is_dir():
-                    if scan_started is not None:
-                        scan_started()
-                    result = _build_game_palette_catalog(
-                        normalized_directory,
-                        xcc_names_enabled=True,
-                        community_names_enabled=True,
-                        cancellation_event=scan_cancellation_event,
-                    )
+                if stale_cache_read_only:
+                    result = GamePaletteCatalog((), {})
+                    persisted_snapshot_needs_update = False
                 else:
-                    result = (), {}
+                    persisted_snapshot_needs_update = True
+                    # Palette discovery stays independent of the UI's name-source filters.
+                    if normalized_directory.is_dir():
+                        result = _build_game_palette_catalog(
+                            normalized_directory,
+                            xcc_names_enabled=True,
+                            community_names_enabled=True,
+                            cancellation_event=scan_cancellation_event,
+                        )
+                    else:
+                        result = GamePaletteCatalog((), {})
             else:
                 result, persisted_snapshot_needs_update = persisted_catalog
             _check_palette_cancellation(scan_cancellation_event)
-            rule_index = _get_game_art_rule_index(result[1])
-            use_categories = _palette_use_categories(result[1])
-            persisted_rule_index = (
-                _serialize_game_art_rule_index(rule_index, result[1])
-                if persisted_snapshot_needs_update
-                else None
-            )
+            for config in result.variants.values():
+                _get_game_art_rule_index(config.art_rules)
+                _palette_use_categories(config.art_rules)
             _check_palette_cancellation(cancellation_event)
+            current_target_fingerprint = (
+                _game_palette_catalog_target_fingerprint(normalized_directory)
+                if persisted_snapshot_needs_update
+                else target_fingerprint
+            )
         except BaseException as exc:
             with _GAME_PALETTE_CACHE_LOCK:
                 _GAME_PALETTE_INFLIGHT.pop(cache_key, None)
@@ -2819,13 +4235,22 @@ def _load_game_palette_catalog(
         with _GAME_PALETTE_CACHE_LOCK:
             _GAME_PALETTE_INFLIGHT.pop(cache_key, None)
             if _GAME_PALETTE_GENERATIONS.get(directory_key, 0) == generation:
-                _GAME_PALETTE_CACHE[cache_key] = result
-                if persisted_snapshot_needs_update:
+                fingerprint_is_stable = (
+                    target_fingerprint is not None
+                    and current_target_fingerprint == target_fingerprint
+                )
+                if fingerprint_is_stable or stale_cache_read_only:
+                    _GAME_PALETTE_CACHE[cache_key] = result
+                if (
+                    persisted_snapshot_needs_update
+                    and fingerprint_is_stable
+                    and not stale_cache_read_only
+                ):
                     _write_persisted_palette_catalog(
                         directory_key,
                         result,
-                        persisted_rule_index,
-                        use_categories,
+                        target_fingerprint,
+                        algorithm_fingerprint,
                     )
             pending.set_result(result)
         _check_palette_cancellation(cancellation_event)
@@ -2844,17 +4269,55 @@ def load_game_palette_catalog_snapshot(
     directory: Path,
     *,
     cancellation_event: Event | None = None,
-    scan_started: Callable[[], None] | None = None,
-) -> tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]]:
+    on_cache_check_completed: Callable[[], None] | None = None,
+    on_loading_started: Callable[[], None] | None = None,
+) -> GamePaletteCatalog:
     try:
+        _check_palette_cancellation(cancellation_event)
+        if _game_palette_catalog_cache_format_requires_confirmation(directory):
+            raise GamePaletteCatalogCacheExpiredError(
+                "The game palette cache version is outdated."
+            )
+        target_fingerprint = _game_palette_catalog_target_fingerprint(
+            _normalized_palette_directory(directory)
+        )
+        algorithm_fingerprint = _game_palette_catalog_algorithm_fingerprint()
+        if game_palette_catalog_cache_requires_confirmation(
+            directory,
+            target_fingerprint=target_fingerprint,
+            algorithm_fingerprint=algorithm_fingerprint,
+        ):
+            raise GamePaletteCatalogCacheExpiredError(
+                "The game palette cache inputs have changed."
+            )
+        _check_palette_cancellation(cancellation_event)
+        if on_cache_check_completed is not None:
+            on_cache_check_completed()
         return _load_game_palette_catalog(
             directory,
             cancellation_event=cancellation_event,
             scan_cancellation_event=cancellation_event,
-            scan_started=scan_started,
+            target_fingerprint=target_fingerprint,
+            algorithm_fingerprint=algorithm_fingerprint,
+            on_loading_started=on_loading_started,
         )
     finally:
         clear_game_palette_catalog_scheduled(directory)
+
+
+# @arch mix-browser.cached-game-palette-catalog service | en: Reads the persisted game palette catalog without checking or rebuilding its inputs | zh: 只读取持久化游戏色盘缓存，不检查输入也不重建缓存
+def load_cached_game_palette_catalog(
+    directory: Path,
+) -> GamePaletteCatalog | None:
+    """Read the on-disk catalog for developer diagnostics without a rescan."""
+    directory_key = game_palette_catalog_directory_key(directory)
+    result = _read_persisted_palette_catalog(
+        directory_key,
+        None,
+        "",
+        allow_stale_read=True,
+    )
+    return result[0] if result is not None else None
 
 
 # @arch mix-browser.refresh-game-palette-catalog service | en: Rebuilds and caches palette data for a game directory | zh: 重建并缓存游戏目录的色盘数据
@@ -2862,14 +4325,19 @@ def refresh_game_palette_catalog(
     directory: Path,
     *,
     cancellation_event: Event | None = None,
-) -> tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]]:
+) -> GamePaletteCatalog:
     invalidate_game_palette_catalog(directory)
-    return _load_game_palette_catalog(
+    catalog = _load_game_palette_catalog(
         directory,
         cancellation_event=cancellation_event,
         scan_cancellation_event=cancellation_event,
         use_persisted_cache=False,
     )
+    with _GAME_PALETTE_CACHE_LOCK:
+        _GAME_PALETTE_STALE_CACHE_ALLOWED.discard(
+            game_palette_catalog_directory_key(directory)
+        )
+    return catalog
 
 
 def _build_game_palette_catalog(
@@ -2878,9 +4346,8 @@ def _build_game_palette_catalog(
     xcc_names_enabled: bool,
     community_names_enabled: bool,
     cancellation_event: _PaletteCancellationSignal = None,
-) -> tuple[tuple[PaletteOption, ...], dict[str, dict[str, str]]]:
+) -> GamePaletteCatalog:
     palettes: list[PaletteOption] = []
-    rule_configs: list[tuple[str, bytes]] = []
     seen_archives: set[tuple[str, int, int]] = set()
     pending = []
 
@@ -2935,20 +4402,6 @@ def _build_game_palette_catalog(
         for entry in archive.entries:
             _check_palette_cancellation(cancellation_event)
             name = entry.name or ""
-            normalized_name = Path(name).name.casefold()
-            if (
-                normalized_name in _GAME_RULE_CONFIG_NAMES
-                and len(rule_configs) < _MAX_GAME_RULE_CONFIGS
-            ):
-                data = _read_preview_mix_entry_bytes(
-                    archive,
-                    entry,
-                    max_bytes=_MAX_GAME_RULE_CONFIG_BYTES,
-                    cancellation_event=cancellation_event,
-                )
-                if data is not None:
-                    rule_configs.append((normalized_name, data))
-
             is_palette = (
                 Path(name).suffix.casefold() == ".pal"
                 or (entry.file_type or "").casefold() == "pal"
@@ -2993,63 +4446,257 @@ def _build_game_palette_catalog(
     unique: dict[tuple[str, tuple[tuple[int, int, int], ...]], PaletteOption] = {}
     for palette in palettes:
         unique.setdefault((palette.name.casefold(), palette.colors), palette)
-    return tuple(unique.values()), _read_game_art_palette_rules(directory, rule_configs)
+    variants: dict[str, GameConfigVariant] = {}
+    for variant in ("ra2", "yr"):
+        _check_palette_cancellation(cancellation_event)
+        game_config_files = _load_game_palette_config_files(
+            directory,
+            session,
+            variant,
+            cancellation_event=cancellation_event,
+        )
+        if not game_config_files:
+            continue
+        art_rules, timing_conflicts, shp_segments = _read_game_art_palette_rules(
+            game_config_files.get("rules"),
+            game_config_files.get("art"),
+        )
+        rules_file = game_config_files.get("rules")
+        art_file = game_config_files.get("art")
+        variants[variant] = GameConfigVariant(
+            art_rules,
+            rules_file.source if rules_file is not None else "",
+            art_file.source if art_file is not None else "",
+            timing_conflicts,
+            shp_segments,
+            _decode_game_config_text(rules_file.data)
+            if rules_file is not None
+            else "",
+            _decode_game_config_text(art_file.data)
+            if art_file is not None
+            else "",
+        )
+    return GamePaletteCatalog(tuple(unique.values()), variants)
 
 
-def _read_game_art_palette_rules(
+# @arch mix-browser.game-config-file-loader service | en: Reads one version's highest-priority Rules and Art sources | zh: 读取指定版本优先级最高的 Rules 与 Art 来源
+def _load_game_palette_config_files(
     directory: Path,
-    archive_configs: list[tuple[str, bytes]],
-) -> dict[str, dict[str, str]]:
-    fields = (
-        "palette",
-        "custompalette",
-        *_PALETTE_RESOURCE_REFERENCE_FIELDS,
-        "newtheater",
-        "terrainpalette",
-        "altpalette",
-        "animpalette",
-        "cameo",
-        "altcameo",
-        "cameopalette",
-        "sidebarimage",
-        "sidebarpalette",
-        "firerspalette",
-        "foundation",
-        "sequence",
-        "rotates",
-        "rotcount",
-        "turretoffset",
-        "barrellength",
-        "voxel",
-        "layer",
-        "rate",
-        "loopstart",
-        "loopend",
-        "loopcount",
-        "start",
-        "end",
+    session: MixArchiveLoadSession,
+    variant: str,
+    *,
+    cancellation_event: _PaletteCancellationSignal = None,
+) -> dict[str, _GameConfigFile]:
+    try:
+        root_entries = tuple(directory.iterdir())
+    except OSError:
+        return {}
+    entries_by_name = {
+        path.name.casefold(): path
+        for path in root_entries
+        if path.is_file()
+    }
+    root_mix_paths = {
+        path.name.casefold(): path
+        for path in root_entries
+        if path.is_file() and path.suffix.casefold() == ".mix"
+    }
+    if variant not in _GAME_CONFIG_FILE_PAIRS:
+        return {}
+    names = set(entries_by_name)
+    if variant == "yr":
+        present = any(
+            name in {"ra2md.mix", "rulesmd.ini", "artmd.ini"}
+            or re.fullmatch(r"expandmd[0-9]{2}\.mix", name)
+            for name in names
+        )
+    else:
+        present = any(
+            name in {"ra2.mix", "rules.ini", "art.ini"}
+            or re.fullmatch(r"expand[0-9]{2}\.mix", name)
+            for name in names
+        )
+    if not present:
+        return {}
+
+    rules_name, art_name = _GAME_CONFIG_FILE_PAIRS[variant]
+    primary_name = "ra2md.mix" if variant == "yr" else "ra2.mix"
+    expansion_prefix = "expandmd" if variant == "yr" else "expand"
+    expansion_paths = [
+        path
+        for name, path in root_mix_paths.items()
+        if re.fullmatch(rf"{expansion_prefix}[0-9]{{2}}\.mix", name)
+    ]
+    if variant == "yr" and not expansion_paths:
+        expansion_prefix = "expand"
+        expansion_paths = [
+            path
+            for name, path in root_mix_paths.items()
+            if re.fullmatch(r"expand[0-9]{2}\.mix", name)
+        ]
+    expansion_paths.sort(key=_game_mix_priority)
+
+    _check_palette_cancellation(cancellation_event)
+    primary_path = root_mix_paths.get(primary_name)
+    primary_archive = None
+    if primary_path is not None:
+        try:
+            primary_archive = session.load(primary_path)
+        except (OSError, ValueError):
+            primary_archive = None
+
+    local_name = "localmd.mix" if variant == "yr" else "local.mix"
+    local_archive = None
+    # Arbitrary nested MIX files are not part of the game-defined config chain.
+    if primary_archive is not None:
+        local_entry = _find_named_mix_entry(primary_archive, local_name)
+        if local_entry is not None:
+            try:
+                local_archive = session.load_nested(primary_archive, local_entry)
+            except (OSError, ValueError):
+                local_archive = None
+
+    expansion_archives: list[tuple[MixArchiveIndex, Path]] = []
+    for path in expansion_paths:
+        _check_palette_cancellation(cancellation_event)
+        try:
+            expansion_archives.append((session.load(path), path))
+        except (OSError, ValueError):
+            continue
+
+    # Root loose files win. In MIX files, expansion archives precede the main
+    # archive, whose recognized local child is checked last.
+    archives = [
+        (archive, source)
+        for archive, source in (
+            *((archive, str(path)) for archive, path in expansion_archives),
+            (primary_archive, str(primary_path) if primary_path is not None else ""),
+            (
+                local_archive,
+                f"{primary_path}!{local_name}" if primary_path is not None else "",
+            ),
+        )
+        if archive is not None
+    ]
+    selected: dict[str, _GameConfigFile] = {}
+    for category, filename in (("rules", rules_name), ("art", art_name)):
+        loose_path = entries_by_name.get(filename.casefold())
+        if loose_path is not None:
+            try:
+                if loose_path.stat().st_size <= 8 * 1024 * 1024:
+                    selected[category] = _GameConfigFile(
+                        loose_path.read_bytes(),
+                        str(loose_path),
+                    )
+                    continue
+            except OSError:
+                pass
+
+        for archive, archive_source in archives:
+            _check_palette_cancellation(cancellation_event)
+            entry = _find_named_mix_entry(archive, filename)
+            if entry is None:
+                continue
+            data = _read_preview_mix_entry_bytes(
+                archive,
+                entry,
+                max_bytes=_MAX_GAME_RULE_CONFIG_BYTES,
+                cancellation_event=cancellation_event,
+            )
+            if data is None:
+                continue
+            selected[category] = _GameConfigFile(
+                data,
+                f"{archive_source}!{filename}",
+            )
+            break
+    return selected
+
+def _find_named_mix_entry(
+    archive: MixArchiveIndex,
+    name: str,
+) -> MixEntry | None:
+    expected_name = name.casefold()
+    return next(
+        (
+            entry
+            for entry in archive.entries
+            if Path((entry.name or "").replace("\\", "/")).name.casefold()
+            == expected_name
+        ),
+        None,
     )
+
+
+# @arch mix-browser.game-art-rule-parser utility | en: Links Rules entries to exact Art sections, skips ambiguous entries, and derives palette categories | zh: 将 Rules 条目关联到大小写严格匹配的 Art 节，跳过存在歧义的项目并推断色盘类别
+def _read_game_art_palette_rules(
+    rules_config: _GameConfigFile | None,
+    art_config: _GameConfigFile | None,
+) -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, tuple[GameConfigConflict, ...]],
+    dict[str, tuple[ShpFrameSegment, ...]],
+]:
     rules: dict[str, dict[str, str]] = {}
+    animation_art_sections: set[str] = set()
     projectile_names: set[str] = set()
     particle_names: set[str] = set()
-    particle_system_names: set[str] = set()
 
-    def mark_resource_kind(value: str, kind: str) -> None:
-        for stem in _palette_resource_stems(
-            {"image": value}
-        ):
-            resource_rules = rules.setdefault(stem, {})
-            previous = resource_rules.get("_asset_kind")
-            if previous is None:
-                resource_rules["_asset_kind"] = kind
-            elif previous != kind:
-                resource_rules["_asset_kind"] = "ambiguous"
+    def parse_config(
+        config_file: _GameConfigFile | None,
+    ) -> tuple[
+        dict[str, dict[str, str]],
+        str,
+        frozenset[str],
+        dict[str, frozenset[str]],
+    ]:
+        if config_file is None or not config_file.data:
+            return {}, "", frozenset(), {}
+        text = _decode_game_config_text(config_file.data)
 
-    def merge_config(data: bytes) -> None:
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = data.decode("cp1252", errors="replace")
+        # Repeated names count even when the key value or section body is empty.
+        section_counts: dict[str, int] = {}
+        key_counts: dict[str, dict[str, int]] = {}
+        current_section = ""
+        current_option = False
+        previous_indent = 0
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith((";", "#", "//")):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if stripped.startswith("[") and "]" in stripped:
+                current_section = stripped[1 : stripped.index("]")].strip()
+                section_counts[current_section] = (
+                    section_counts.get(current_section, 0) + 1
+                )
+                current_option = False
+                previous_indent = indent
+                continue
+            if current_option and indent > previous_indent:
+                continue
+            if current_section:
+                key = (
+                    line.split("=", 1)[0].strip()
+                    if "=" in line
+                    else stripped
+                ).casefold()
+                if key:
+                    section_keys = key_counts.setdefault(current_section, {})
+                    section_keys[key] = section_keys.get(key, 0) + 1
+                current_option = bool(key)
+                previous_indent = indent
+            else:
+                current_option = False
+                previous_indent = indent
+        duplicate_sections = frozenset(
+            section for section, count in section_counts.items() if count > 1
+        )
+        duplicate_keys = {
+            section: frozenset(key for key, count in keys.items() if count > 1)
+            for section, keys in key_counts.items()
+            if any(count > 1 for count in keys.values())
+        }
 
         parser = configparser.ConfigParser(
             interpolation=None,
@@ -3059,127 +4706,466 @@ def _read_game_art_palette_rules(
             comment_prefixes=(";", "#", "//"),
             inline_comment_prefixes=(";",),
         )
-        parser.optionxform = str.casefold
+        parser.optionxform = str
         try:
             parser.read_string(text)
         except configparser.Error:
-            return
-
+            return {}, text, duplicate_sections, duplicate_keys
+        sections: dict[str, dict[str, str]] = {}
         for section in parser.sections():
-            section_rules = rules.setdefault(section.casefold(), {})
-            for field in fields:
-                value = (parser.get(section, field, fallback="") or "").strip()
-                if value:
-                    section_rules[field] = value
-
-            for field, value in parser.items(section):
-                if not value:
-                    continue
-                if field == "projectile":
-                    projectile_names.update(_palette_resource_stems({"image": value}))
-                elif field in _ANIMATION_REFERENCE_FIELDS:
-                    mark_resource_kind(value, "animation")
-
-            if section.casefold() in {"overlaytypes", "terraintypes"}:
-                for _, value in parser.items(section):
-                    if value:
-                        mark_resource_kind(value, "terrain")
-            elif section.casefold() == "particles":
-                particle_names.update(
-                    stem
-                    for _, value in parser.items(section)
-                    if value
-                    for stem in _palette_resource_stems({"image": value})
-                )
-            elif section.casefold() == "particlesystems":
-                particle_system_names.update(
-                    stem
-                    for _, value in parser.items(section)
-                    if value
-                    for stem in _palette_resource_stems({"image": value})
-                )
-            elif section.casefold() == "voxelanims":
-                for _, value in parser.items(section):
-                    if value:
-                        mark_resource_kind(value, "unit")
-
-            if section.casefold() == "animations":
-                for _, value in parser.items(section):
-                    if not value:
-                        continue
-                    resource_name = value.split(";", 1)[0].split(",", 1)[0]
-                    resource_stem = Path(resource_name.strip()).stem.casefold()
-                    if resource_stem:
-                        mark_resource_kind(resource_stem, "animation")
-                in_animation_section = False
-                for line in text.splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith((";", "#", "//")):
-                        continue
-                    if stripped.startswith("[") and "]" in stripped:
-                        in_animation_section = (
-                            stripped[1 : stripped.index("]")].strip().casefold()
-                            == "animations"
-                        )
-                        continue
-                    if not in_animation_section or "=" not in line:
-                        continue
-                    value = line.split("=", 1)[1].strip()
-                    parts = value.split(";")
-                    if (
-                        len(parts) < 2
-                        or not parts[0].strip().casefold().startswith("old_")
-                    ):
-                        continue
-                    alias_stem = Path(parts[1].strip()).stem.casefold()
-                    if alias_stem:
-                        mark_resource_kind(alias_stem, "animation")
-
-    configs_by_name: dict[str, list[bytes]] = {}
-    for filename, data in archive_configs:
-        configs_by_name.setdefault(filename, []).append(data)
-
-    for filename in _GAME_RULE_CONFIG_NAMES:
-        for data in configs_by_name.get(filename, ()):
-            merge_config(data)
-        path = directory / filename
-        try:
-            if path.stat().st_size > 8 * 1024 * 1024:
+            if section in duplicate_sections:
                 continue
-            data = path.read_bytes()
-        except OSError:
-            continue
-        merge_config(data)
-    for projectile_name in projectile_names:
-        projectile_rules = rules.get(projectile_name, {})
-        image = projectile_rules.get("image", "")
-        if not image:
-            continue
-        projectile_kind = (
-            "unit" if _is_enabled(projectile_rules.get("firerspalette", "")) else "projectile"
+            sections[section] = {
+                field: (value or "").strip()
+                for field, value in parser.items(section)
+                if field.casefold() not in duplicate_keys.get(section, ())
+            }
+        return sections, text, duplicate_sections, duplicate_keys
+
+    (
+        rules_sections,
+        rules_text,
+        duplicate_rules_sections,
+        duplicate_rules_keys,
+    ) = parse_config(rules_config)
+    (
+        art_sections,
+        _art_text,
+        duplicate_art_sections,
+        duplicate_art_keys,
+    ) = parse_config(art_config)
+    rules_sections_by_folded_name: dict[str, list[str]] = {}
+    for section in rules_sections:
+        rules_sections_by_folded_name.setdefault(section.casefold(), []).append(section)
+
+    def find_rules_section(name: str) -> str | None:
+        if name in rules_sections:
+            return name
+        candidates = rules_sections_by_folded_name.get(name.casefold(), ())
+        return candidates[0] if len(candidates) == 1 else None
+
+    def reference_names(value: str) -> tuple[str, ...]:
+        return tuple(
+            name
+            for part in value.split(",")
+            if (name := part.split(";", 1)[0].strip().strip("\"'"))
         )
-        mark_resource_kind(image, projectile_kind)
-    for particle_name in particle_names | particle_system_names:
-        particle_rules = rules.get(particle_name, {})
-        image = particle_rules.get("image", "")
-        if image:
-            mark_resource_kind(image, "animation")
+
+    art_rules: dict[str, dict[str, str]] = {}
+    art_fields_by_exact_name: dict[str, dict[str, str]] = {}
+    for section, section_fields in art_sections.items():
+        normalized_fields = {
+            field.casefold(): value
+            for field, value in section_fields.items()
+        }
+        art_fields_by_exact_name[section] = normalized_fields
+        art_rules.setdefault(section.casefold(), normalized_fields)
+
+    # Rules.Image names an Art section. Keep this link exact and separate from
+    # the Art fields; Rules and Art sections are not INI override layers.
+    rules_to_art: dict[str, str] = {}
+    for section, section_fields in rules_sections.items():
+        art_section_name = (
+            section_fields["Image"] if "Image" in section_fields else section
+        )
+        if (
+            art_section_name in art_sections
+            or art_section_name in duplicate_art_sections
+        ):
+            rules_to_art[section] = art_section_name
+
+    timing_conflicts: dict[str, list[GameConfigConflict]] = {}
+
+    def add_timing_conflict(stem: str, conflict: GameConfigConflict) -> None:
+        if stem:
+            conflicts = timing_conflicts.setdefault(stem.casefold(), [])
+            if conflict not in conflicts:
+                conflicts.append(conflict)
+
+    ambiguous_image_targets: dict[str, set[str]] = {}
+    current_rules_section = ""
+    for line in rules_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "//")):
+            continue
+        if stripped.startswith("[") and "]" in stripped:
+            current_rules_section = stripped[1 : stripped.index("]")].strip()
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip().casefold() != "image":
+            continue
+        if (
+            current_rules_section not in duplicate_rules_sections
+            and "image" not in duplicate_rules_keys.get(current_rules_section, ())
+        ):
+            continue
+        target = value.split(";", 1)[0].strip().strip("\"'")
+        if target:
+            ambiguous_image_targets.setdefault(
+                current_rules_section,
+                set(),
+            ).add(target)
+
+    for section in duplicate_rules_sections:
+        conflict = GameConfigConflict("rules", "section", section)
+        add_timing_conflict(
+            section,
+            conflict,
+        )
+        for target in ambiguous_image_targets.get(section, ()):
+            add_timing_conflict(target, conflict)
+    for section, keys in duplicate_rules_keys.items():
+        if "image" in keys:
+            conflict = GameConfigConflict("rules", "key", section, "Image")
+            add_timing_conflict(
+                section,
+                conflict,
+            )
+            for target in ambiguous_image_targets.get(section, ()):
+                add_timing_conflict(target, conflict)
+
+    for section in duplicate_art_sections:
+        conflict = GameConfigConflict("art", "section", section)
+        add_timing_conflict(section, conflict)
+        for rules_section, art_section in rules_to_art.items():
+            if art_section == section:
+                add_timing_conflict(rules_section, conflict)
+    for section, keys in duplicate_art_keys.items():
+        timing_keys = keys & {"rate", "randomrate", "normalized"}
+        for key in timing_keys:
+            conflict = GameConfigConflict(
+                "art",
+                "key",
+                section,
+                {"rate": "Rate", "randomrate": "RandomRate", "normalized": "Normalized"}[key],
+            )
+            add_timing_conflict(section, conflict)
+            for rules_section, art_section in rules_to_art.items():
+                if art_section == section:
+                    add_timing_conflict(rules_section, conflict)
+
+    def mark_asset_kind(stem: str, kind: str) -> None:
+        if not stem:
+            return
+        section_rules = rules.setdefault(stem.casefold(), {})
+        previous = section_rules.get("_asset_kind")
+        if previous is None:
+            section_rules["_asset_kind"] = kind
+        elif previous != kind:
+            section_rules["_asset_kind"] = "ambiguous"
+
+    def mark_asset_playback_kind(stem: str, kind: str) -> None:
+        if not stem:
+            return
+        section_rules = rules.setdefault(stem.casefold(), {})
+        previous = section_rules.get("_playback_kind")
+        if previous is None:
+            section_rules["_playback_kind"] = kind
+        elif previous != kind:
+            section_rules["_playback_kind"] = "ambiguous"
+
+    def mark_asset_palette_kind(stem: str, kind: str) -> None:
+        if not stem:
+            return
+        section_rules = rules.setdefault(stem.casefold(), {})
+        previous = section_rules.get("_palette_kind")
+        if previous is None:
+            section_rules["_palette_kind"] = kind
+        elif previous != kind:
+            section_rules["_palette_kind"] = "ambiguous"
+
+    def mark_resource_kind(
+        value: str,
+        kind: str,
+        playback_kind: str | None = None,
+    ) -> None:
+        for stem in _palette_resource_stems({"image": value}):
+            mark_asset_kind(stem, kind)
+            if playback_kind is not None:
+                mark_asset_playback_kind(stem, playback_kind)
+
+    def mark_art_section_kind(
+        section_name: str,
+        kind: str,
+        playback_kind: str | None = None,
+    ) -> None:
+        section_fields = art_fields_by_exact_name.get(section_name)
+        if section_fields is None:
+            return
+        resource_stems = _palette_resource_stems(section_fields)
+        if not resource_stems:
+            resource_stems = (Path(section_name).stem.casefold(),)
+        for stem in resource_stems:
+            mark_asset_kind(stem, kind)
+            if playback_kind is not None:
+                mark_asset_playback_kind(stem, playback_kind)
+        art_rules_for_section = art_rules.get(section_name.casefold())
+        if art_rules_for_section is not None:
+            previous = art_rules_for_section.get("_asset_kind")
+            if previous is None:
+                art_rules_for_section["_asset_kind"] = kind
+            elif previous != kind:
+                art_rules_for_section["_asset_kind"] = "ambiguous"
+            if playback_kind is not None:
+                previous_playback_kind = art_rules_for_section.get(
+                    "_playback_kind"
+                )
+                if previous_playback_kind is None:
+                    art_rules_for_section["_playback_kind"] = playback_kind
+                elif previous_playback_kind != playback_kind:
+                    art_rules_for_section["_playback_kind"] = "ambiguous"
+
+    def mark_rules_reference_kind(
+        value: str,
+        kind: str,
+        playback_kind: str | None = None,
+    ) -> None:
+        for name in reference_names(value):
+            rules_section_name = find_rules_section(name)
+            if rules_section_name is not None:
+                art_section_name = rules_to_art.get(rules_section_name)
+                if art_section_name is not None:
+                    if playback_kind == "animation":
+                        animation_art_sections.add(art_section_name)
+                    mark_art_section_kind(
+                        art_section_name,
+                        kind,
+                        playback_kind,
+                    )
+                else:
+                    mark_resource_kind(name, kind, playback_kind)
+            elif name in art_sections:
+                art_section_name = name
+                if playback_kind == "animation":
+                    animation_art_sections.add(art_section_name)
+                mark_art_section_kind(
+                    art_section_name,
+                    kind,
+                    playback_kind,
+                )
+            else:
+                mark_resource_kind(name, kind, playback_kind)
+
+    for section, section_fields in rules_sections.items():
+        section_id = section.casefold()
+        for field, value in section_fields.items():
+            normalized_field = field.casefold()
+            if normalized_field == "projectile":
+                projectile_names.update(reference_names(value))
+            elif normalized_field in _ANIMATION_REFERENCE_FIELDS:
+                mark_rules_reference_kind(
+                    value,
+                    "animation",
+                    playback_kind="animation",
+                )
+
+        if section_id in {"overlaytypes", "terraintypes"}:
+            for value in section_fields.values():
+                mark_rules_reference_kind(value, "terrain")
+        elif section_id == "particles":
+            particle_names.update(
+                name
+                for value in section_fields.values()
+                for name in reference_names(value)
+            )
+        elif section_id == "voxelanims":
+            for value in section_fields.values():
+                mark_rules_reference_kind(value, "unit")
+
+        if section_id == "animations":
+            for value in section_fields.values():
+                resource_name = value.split(";", 1)[0].split(",", 1)[0].strip()
+                mark_rules_reference_kind(
+                    resource_name,
+                    "animation",
+                    playback_kind="animation",
+                )
+
+    in_animations_section = False
+    for line in rules_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "//")):
+            continue
+        if stripped.startswith("[") and "]" in stripped:
+            section_name = stripped[1 : stripped.index("]")].strip()
+            in_animations_section = (
+                section_name.casefold() == "animations"
+                and section_name not in duplicate_rules_sections
+            )
+            continue
+        if not in_animations_section or "=" not in line:
+            continue
+        parts = line.split("=", 1)[1].strip().split(";")
+        if len(parts) > 1 and parts[0].strip().casefold().startswith("old_"):
+            mark_rules_reference_kind(
+                parts[1].strip(),
+                "animation",
+                playback_kind="animation",
+            )
+
+    registry_kinds = {
+        "buildingtypes": "building",
+        "infantrytypes": "unit",
+        "vehicletypes": "unit",
+        "aircrafttypes": "unit",
+    }
+    for registry, kind in registry_kinds.items():
+        for section, section_fields in rules_sections.items():
+            if section.casefold() != registry:
+                continue
+            for rule_name in section_fields.values():
+                rules_section_name = find_rules_section(rule_name.strip())
+                art_section_name = rules_to_art.get(rules_section_name or "")
+                if art_section_name is not None:
+                    mark_art_section_kind(art_section_name, kind)
+
+    for projectile_name in projectile_names:
+        projectile_section_name = find_rules_section(projectile_name)
+        if projectile_section_name is None:
+            continue
+        projectile_section = rules_sections[projectile_section_name]
+        art_section_name = rules_to_art.get(projectile_section_name)
+        if art_section_name is None:
+            continue
+        projectile_fields = {
+            field.casefold(): value
+            for field, value in projectile_section.items()
+        }
+        projectile_kind = (
+            "unit"
+            if _is_enabled(projectile_fields.get("firerspalette", ""))
+            else "projectile"
+        )
+        mark_art_section_kind(art_section_name, projectile_kind)
+    for particle_name in particle_names:
+        particle_section_name = find_rules_section(particle_name)
+        if (
+            particle_section_name is None
+            or particle_section_name in duplicate_rules_sections
+            or "image" in duplicate_rules_keys.get(
+                particle_section_name,
+                (),
+            )
+        ):
+            continue
+        art_section_name = rules_to_art.get(particle_section_name or "")
+        if art_section_name is not None:
+            mark_art_section_kind(
+                art_section_name,
+                "animation",
+                playback_kind="particle",
+            )
+        else:
+            particle_section = rules_sections.get(particle_section_name)
+            if particle_section is not None:
+                image_name = particle_section.get("Image", "")
+                mark_rules_reference_kind(
+                    image_name,
+                    "animation",
+                    playback_kind="particle",
+                )
+
+    vehicle_rule_names = {
+        name.casefold()
+        for registry in ("vehicletypes", "aircrafttypes")
+        for section_name, section_fields in rules_sections.items()
+        if section_name.casefold() == registry
+        for value in section_fields.values()
+        for name in reference_names(value)
+    }
+    for rules_name, rules_fields in rules_sections.items():
+        if (
+            rules_name.casefold() not in vehicle_rule_names
+            or rules_name in duplicate_rules_sections
+        ):
+            continue
+        duplicate_keys = duplicate_rules_keys.get(rules_name, frozenset())
+        if duplicate_keys.intersection(_UNIT_CONTEXT_ANIMATION_FIELDS):
+            continue
+        normalized_rules_fields = {
+            field.casefold(): value for field, value in rules_fields.items()
+        }
+        art_name = rules_to_art.get(rules_name)
+        art_fields = art_sections.get(art_name or "")
+        normalized_art_fields = (
+            {
+                field.casefold(): value
+                for field, value in art_fields.items()
+            }
+            if art_fields is not None
+            else {}
+        )
+        if (
+            art_name is None
+            or art_fields is None
+            or art_name in duplicate_art_sections
+            or "remapable" in duplicate_art_keys.get(art_name, frozenset())
+            or not _is_enabled(normalized_art_fields.get("remapable", ""))
+        ):
+            continue
+        for field in _UNIT_CONTEXT_ANIMATION_FIELDS:
+            value = normalized_rules_fields.get(field)
+            if value is not None:
+                for stem in _palette_resource_stems({"image": value}):
+                    mark_asset_palette_kind(stem, "unit")
     for resource_stem, resource_rules in tuple(rules.items()):
         if resource_rules.get("_asset_kind") != "animation":
             continue
         # RA2/YR S and Y animation variants retain the base animation palette category.
         for faction_suffix in ("s", "y"):
-            rules.setdefault(f"{resource_stem}{faction_suffix}", {"_asset_kind": "animation"})
-    return rules
+            variant_stem = f"{resource_stem}{faction_suffix}"
+            mark_asset_kind(variant_stem, "animation")
+            playback_kind = resource_rules.get("_playback_kind")
+            if playback_kind is not None:
+                mark_asset_playback_kind(variant_stem, playback_kind)
+    for stem, metadata in rules.items():
+        if not any(
+            metadata.get(field)
+            for field in ("_asset_kind", "_playback_kind", "_palette_kind")
+        ):
+            continue
+        art_section_rules = art_rules.setdefault(stem, {})
+        for field in ("_asset_kind", "_playback_kind", "_palette_kind"):
+            value = metadata.get(field)
+            if value is None:
+                continue
+            previous = art_section_rules.get(field)
+            if previous is None:
+                art_section_rules[field] = value
+            elif previous != value:
+                art_section_rules[field] = "ambiguous"
+    return (
+        art_rules,
+        {
+            stem: tuple(conflicts)
+            for stem, conflicts in timing_conflicts.items()
+        },
+        resolve_shp_frame_segments(
+            rules_sections,
+            art_sections,
+            rules_to_art,
+            projectile_names=frozenset(projectile_names),
+            animation_art_sections=frozenset(animation_art_sections),
+            duplicate_rules_sections=duplicate_rules_sections,
+            duplicate_rules_keys=duplicate_rules_keys,
+            duplicate_art_sections=duplicate_art_sections,
+            duplicate_art_keys=duplicate_art_keys,
+        ),
+    )
 
 
-def _game_mix_priority(path: Path) -> int:
+def _game_mix_priority(path: Path) -> tuple[int, int]:
     name = path.name.casefold()
-    if name in {"ra2.mix", "ra2md.mix", "expandmd01.mix"}:
-        return 0
+    expansion_match = re.fullmatch(r"expand(?:md)?([0-9]{2})\.mix", name)
+    if expansion_match is not None:
+        return 0, -int(expansion_match.group(1))
+    if name in {"ra2.mix", "ra2md.mix"}:
+        return 1, 0
     if name.startswith(("movie", "movmd", "theme", "lang")):
-        return 2
-    return 1
+        return 3, 0
+    return 2, 0
 
 
 def _preferred_palette_names(
@@ -3225,6 +5211,8 @@ def _preferred_palette_names(
     elif _is_enabled(rules.get("terrainpalette", "")):
         return (_THEATER_SUFFIXES[theater][1],)
     elif "animpalette" in rules:
+        return (_THEATER_SUFFIXES[theater][0],)
+    elif rules.get("_palette_kind") == "unit":
         return (_THEATER_SUFFIXES[theater][0],)
 
     linked_names = (
@@ -3556,12 +5544,17 @@ def _contextual_palette_names(
     *,
     archive_palette_names: tuple[str, ...] = (),
     shp_dimensions: tuple[int, int, int] | None = None,
+    game_variant: str | None = None,
 ) -> tuple[str, ...]:
     asset_stem = Path(entry_name).stem.casefold()
     local_palettes = [palette for palette in palettes if palette.group == "local"]
     game_palettes = [
         palette for palette in palettes if palette.group in {"game", "other"}
     ]
+    game_palettes = _prioritize_same_name_game_variant(
+        game_palettes,
+        game_variant,
+    )
 
     local_exact_matches = tuple(
         dict.fromkeys(
@@ -3576,7 +5569,7 @@ def _contextual_palette_names(
     archive_family_palette_names = tuple(
         name
         for name in archive_palette_names
-        if Path(name).stem.casefold().startswith(("mpls", "ldscrn"))
+        if Path(name).stem.casefold().startswith(("mpls", "mpyls", "ldscrn"))
     )
     for archive_palette_name in archive_family_palette_names:
         for candidate_group in (local_palettes, game_palettes):
@@ -3652,19 +5645,20 @@ def _contextual_palette_names(
             dict.fromkeys(palette.name for palette in prefix_matches[longest])
         )
 
-    similar_local_palette = _best_similar_palette(asset_stem, local_palettes)
-    if similar_local_palette is not None:
-        return (similar_local_palette.name,)
-
-    game_directory_palettes = [
-        palette for palette in palettes if palette.group == "game"
-    ]
-    similar_game_palette = _best_similar_palette(
+    related_local_palette = _best_shared_prefix_palette(
         asset_stem,
-        game_directory_palettes,
+        local_palettes,
+        minimum_prefix_length=_MIN_PALETTE_FAMILY_PREFIX_LENGTH,
     )
-    if similar_game_palette is not None:
-        return (similar_game_palette.name,)
+    if related_local_palette is not None:
+        return (related_local_palette.name,)
+
+    related_game_palette = _best_shared_prefix_palette(
+        asset_stem,
+        [palette for palette in game_palettes if palette.group == "game"],
+    )
+    if related_game_palette is not None:
+        return (related_game_palette.name,)
 
     if local_palettes:
         selected_local = min(
@@ -3679,34 +5673,88 @@ def _contextual_palette_names(
     return ()
 
 
-def _best_similar_palette(
+def _game_variant_from_archive_context(context: tuple[str, ...]) -> str | None:
+    archive_stems = tuple(
+        Path(archive_name).stem.casefold()
+        for part in context
+        for archive_name in re.findall(r"[^!>\\/]+\.mix", part, re.IGNORECASE)
+    )
+    if any(stem.endswith("md") for stem in archive_stems):
+        return "yr"
+    if any(
+        stem in {"ra2", "neutral", "expand", "ecache", "isogen", "isotem"}
+        for stem in archive_stems
+    ):
+        return "ra2"
+    return None
+
+
+def _game_variant_from_palette_source(source: str) -> str | None:
+    if not source.startswith("Game: "):
+        return None
+    return _game_variant_from_archive_context(tuple(source[6:].split("!")))
+
+
+def _palette_matches_game_variant(palette: PaletteOption, game_variant: str) -> bool:
+    if palette.group != "game":
+        return True
+    source_variant = _game_variant_from_palette_source(palette.source)
+    return source_variant is None or source_variant == game_variant
+
+
+def _prioritize_same_name_game_variant(
+    palettes: Sequence[PaletteOption],
+    game_variant: str | None,
+) -> list[PaletteOption]:
+    """Prefer the selected variant only among duplicate palette basenames."""
+    ordered = list(palettes)
+    if game_variant not in {"ra2", "yr"}:
+        return ordered
+    positions_by_name: dict[str, list[int]] = {}
+    for index, palette in enumerate(ordered):
+        positions_by_name.setdefault(
+            Path(palette.name).name.casefold(),
+            [],
+        ).append(index)
+    for positions in positions_by_name.values():
+        if len(positions) < 2:
+            continue
+        candidates = [ordered[index] for index in positions]
+        candidates.sort(
+            key=lambda palette: (
+                0 if _palette_matches_game_variant(palette, game_variant) else 1,
+            )
+        )
+        for index, palette in zip(positions, candidates):
+            ordered[index] = palette
+    return ordered
+
+
+def _best_shared_prefix_palette(
     asset_stem: str,
     palettes: list[PaletteOption],
+    *,
+    minimum_prefix_length: int = _MIN_PALETTE_FAMILY_PREFIX_LENGTH,
 ) -> PaletteOption | None:
-    scored_palettes = [
-        (
-            SequenceMatcher(
-                None,
-                asset_stem,
-                Path(palette.name).stem.casefold(),
-                autojunk=False,
-            ).ratio(),
-            palette,
-        )
-        for palette in palettes
-    ]
-    if not scored_palettes:
+    matching_palettes = []
+    for palette in palettes:
+        palette_stem = Path(palette.name).stem.casefold()
+        shared_prefix_length = _common_prefix_length(asset_stem, palette_stem)
+        if shared_prefix_length < minimum_prefix_length:
+            continue
+        matching_palettes.append((shared_prefix_length, palette))
+    if not matching_palettes:
         return None
 
-    best_similarity = max(score for score, _ in scored_palettes)
-    if best_similarity <= _MIN_PALETTE_NAME_SIMILARITY:
-        return None
+    longest_shared_prefix = max(
+        prefix_length for prefix_length, _palette in matching_palettes
+    )
 
     return min(
         (
             palette
-            for score, palette in scored_palettes
-            if score == best_similarity
+            for prefix_length, palette in matching_palettes
+            if prefix_length == longest_shared_prefix
         ),
         key=lambda palette: (
             palette.name.casefold(),
@@ -3714,6 +5762,15 @@ def _best_similar_palette(
             palette.colors,
         ),
     )
+
+
+def _common_prefix_length(first: str, second: str) -> int:
+    length = 0
+    for first_character, second_character in zip(first, second):
+        if first_character != second_character:
+            break
+        length += 1
+    return length
 
 
 def _custom_palette_names(value: str, theater: str) -> tuple[str, ...]:
@@ -3776,59 +5833,6 @@ def _palette_resource_stems(section_rules: dict[str, str]) -> tuple[str, ...]:
             if stem and stem not in {"default", "false", "none", "true", "yes"}:
                 stems.append(stem)
     return tuple(dict.fromkeys(stems))
-
-
-def _new_theater_variant_matches(value: str, entry_stem: str) -> bool:
-    for value_part in value.split(","):
-        candidate_stem = _resource_stem(value_part)
-        candidate_stems = _new_theater_comparison_stems(candidate_stem)
-        entry_stems = _new_theater_comparison_stems(entry_stem)
-
-        for candidate_variant_stem in candidate_stems:
-            for entry_variant_stem in entry_stems:
-                if (
-                    len(candidate_variant_stem) != len(entry_variant_stem)
-                    or len(candidate_variant_stem) < 3
-                ):
-                    continue
-                candidate_variant = candidate_variant_stem[1]
-                entry_variant = entry_variant_stem[1]
-                if (
-                    candidate_variant_stem[0] == entry_variant_stem[0]
-                    and candidate_variant != entry_variant
-                    and (
-                        candidate_variant in _THEATER_LETTER_TO_CODE
-                        or candidate_variant in _NEW_THEATER_PLACEHOLDER_LETTERS
-                    )
-                    and (
-                        entry_variant in _THEATER_LETTER_TO_CODE
-                        or entry_variant in _NEW_THEATER_PLACEHOLDER_LETTERS
-                    )
-                    and candidate_variant_stem[2:] == entry_variant_stem[2:]
-                ):
-                    return True
-    return False
-
-
-def _new_theater_comparison_stems(stem: str) -> tuple[str, ...]:
-    normalized = stem.replace("_", "")
-    stems = [normalized]
-    # Building buildup and damaged assets conventionally append MK and DM.
-    for suffix in ("mk", "dm"):
-        if normalized.endswith(suffix) and len(normalized) - len(suffix) >= 3:
-            stems.append(normalized[: -len(suffix)])
-    return tuple(dict.fromkeys(stems))
-
-
-def _new_theater_variant_signatures(stem: str) -> tuple[tuple[str, str], ...]:
-    stems = _new_theater_comparison_stems(stem)
-    return tuple(
-        dict.fromkeys(
-            (candidate[0], candidate[2:])
-            for candidate in stems
-            if len(candidate) >= 3
-        )
-    )
 
 
 def _infer_asset_palette_kind(
@@ -3943,7 +5947,10 @@ def _archive_context_palette_names(
         if archive_stem == "cameo":
             return ("cameo.pal",)
         if archive_stem in {"load", "loadmd"}:
-            loading_screen_palettes = _loading_screen_palette_names(entry_name)
+            loading_screen_palettes = _loading_screen_palette_names(
+                entry_name,
+                archive_stem=archive_stem,
+            )
             if loading_screen_palettes:
                 return loading_screen_palettes
             continue
@@ -3967,12 +5974,30 @@ def _archive_context_palette_names(
     return ()
 
 
-def _loading_screen_palette_names(entry_name: str) -> tuple[str, ...]:
+def _loading_screen_palette_names(
+    entry_name: str,
+    *,
+    archive_stem: str = "load",
+) -> tuple[str, ...]:
     match = re.fullmatch(r"ls\d{3}([a-z]+?)(\d*)", Path(entry_name).stem.casefold())
     if match is None:
         return ()
-    if not match.group(2):
-        return (f"mpls{match.group(1)}.pal", "mpls.pal")
+    name_family, sequence_number = match.groups()
+    if not sequence_number:
+        if archive_stem == "loadmd":
+            family_stems = {
+                "ukingdom": "mplsuk",
+                "obs": "mplsobs",
+                "yuri": "mpyls",
+            }
+            family_stem = family_stems.get(
+                name_family,
+                f"mpls{name_family[0]}",
+            )
+            return (f"{family_stem}.pal", "mpls.pal")
+        if name_family == "obs":
+            return ("mplsobs.pal",)
+        return ("mpls.pal",)
     palette_suffix = {"a": "a", "b": "a", "s": "s"}.get(match.group(1), "")
     return (f"ldscrn{palette_suffix}.pal",)
 

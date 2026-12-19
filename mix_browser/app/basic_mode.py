@@ -6,9 +6,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from mix_browser.app.api import MixBrowserApplication
+from mix_browser.features.archive.name_catalog import (
+    DEFAULT_MIX_NAME_GAME,
+    community_name_database_path,
+    validate_mix_name_game,
+)
 from mix_browser.features.system_integration.basic_operations import (
     ShellBasicOperationDialog,
 )
@@ -16,11 +21,19 @@ from mix_browser.features.system_integration.explorer_selection import (
     ExplorerSelectionError,
     resolve_explorer_selection,
 )
+from mix_browser.features.system_integration.user_preferences import (
+    SYSTEM_INTEGRATION_USER_PREFERENCES,
+)
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
 from mix_browser.shared.application_settings import create_application_settings
 from mix_browser.shared.application_style import apply_application_style
 from mix_browser.shared.localization import install_translations
 from mix_browser.shared.task_progress_dialog import TaskProgressController
+from mix_browser.shared.user_preferences import (
+    UserPreferenceRegistry,
+    UserPreferenceSettings,
+)
+from mix_browser.shared.window_chrome import ApplicationMessageBox as QMessageBox
 
 
 # @arch mix-browser.basic-mode-entrypoint entrypoint | en: Runs file operations from Explorer without importing the full desktop window | zh: 不导入完整桌面窗口，运行资源管理器发起的文件操作
@@ -34,7 +47,9 @@ def run_basic_mode(arguments: list[str]) -> int:
     app = QApplication([sys.argv[0]])
     app.setApplicationName("MIX Browser")
     app.setApplicationDisplayName(APPLICATION_DISPLAY_NAME)
-    settings = create_application_settings()
+    preference_registry = UserPreferenceRegistry()
+    preference_registry.register_many(SYSTEM_INTEGRATION_USER_PREFERENCES)
+    settings = UserPreferenceSettings(create_application_settings(), preference_registry)
     language = settings.value("ui/language", "system", type=str)
     install_translations(app, language)
     apply_application_style(app)
@@ -67,13 +82,28 @@ def run_basic_mode(arguments: list[str]) -> int:
 
     progress_controller = TaskProgressController(app, language=language)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mix-shell")
+    xcc_names_enabled = settings.value("mixNameSources/xcc", True, type=bool)
+    community_names_enabled = (
+        settings.value("mixNameSources/community", False, type=bool)
+        and community_name_database_path().is_file()
+    )
+    name_game = settings.value(
+        "mixNameSources/game",
+        DEFAULT_MIX_NAME_GAME,
+        type=str,
+    )
+    try:
+        validate_mix_name_game(name_game)
+    except ValueError:
+        name_game = DEFAULT_MIX_NAME_GAME
     try:
         dialog = ShellBasicOperationDialog(
             operation,
             selected_paths,
             MixBrowserApplication(
-                xcc_names_enabled=False,
-                community_names_enabled=False,
+                xcc_names_enabled=xcc_names_enabled,
+                community_names_enabled=community_names_enabled,
+                mix_name_game=name_game,
             ),
             progress_controller,
             executor,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QBuffer, QIODevice
 
@@ -32,6 +33,10 @@ from mix_browser.features.browser.recursive_search import (
 from mix_browser.shared.application_errors import ApplicationApiError
 
 __all__ = ["MixBrowserFeatureApplication"]
+
+if TYPE_CHECKING:
+    from mix_browser.features.browser.asset_preview import EntryPreviewResult
+    from mix_browser.features.browser.shp_frame_export import ShpFrameExportOptions
 
 
 # @arch mix-browser.browser-api component | en: Exposes filesystem management, directory browsing, file addition, and recursive search use cases | zh: 提供文件系统管理、目录浏览、文件添加与递归搜索用例
@@ -389,60 +394,18 @@ class MixBrowserFeatureApplication:
         name_game: str | None = None,
     ) -> dict[str, object]:
         from mix_browser.features.browser.asset_preview import (
-            PaletteLibraryRule,
             indexed_frame_image,
-            load_entry_preview,
-            load_path_preview,
         )
 
-        name_game = self._validate_name_game(name_game)
-        if palette_theater not in {"auto", "tem", "sno", "urb", "des", "lun", "ubn"}:
-            raise ApplicationApiError("invalid_input", f"Unsupported theater: {palette_theater}")
-        if entry_id is not None and not 0 <= entry_id <= 0xFFFFFFFF:
-            raise ApplicationApiError("invalid_input", "A MIX entry ID must be an unsigned 32-bit integer.")
-        library_rules = tuple(
-            PaletteLibraryRule(rule_path, pattern)
-            for rule_path, pattern in palette_library
+        result, _source_name = self._load_preview_source(
+            path,
+            entry_id=entry_id,
+            parent_entry_ids=parent_entry_ids,
+            game_directory=game_directory,
+            palette_theater=palette_theater,
+            palette_library=palette_library,
+            name_game=name_game,
         )
-        if entry_id is None:
-            if parent_entry_ids:
-                raise ApplicationApiError(
-                    "invalid_input",
-                    "Parent entry IDs require a MIX archive entry ID.",
-                )
-            result = load_path_preview(
-                path.expanduser(),
-                game_directory,
-                palette_theater=palette_theater,
-                xcc_names_enabled=self._name_sources_enabled("xcc"),
-                community_names_enabled=self._name_sources_enabled("community"),
-                palette_library=library_rules,
-            )
-        else:
-            archive, archive_path, palette_context = self._load_archive_for_entry(
-                path,
-                parent_entry_ids,
-                name_game=name_game,
-            )
-            entry = next(
-                (item for item in archive.entries if item.file_id == entry_id),
-                None,
-            )
-            if entry is None:
-                raise ApplicationApiError(
-                    "entry_not_found",
-                    f"MIX entry 0x{entry_id:08X} was not found in {archive_path}.",
-                )
-            result = load_entry_preview(
-                archive,
-                entry,
-                game_directory,
-                palette_theater=palette_theater,
-                xcc_names_enabled=self._name_sources_enabled("xcc"),
-                community_names_enabled=self._name_sources_enabled("community"),
-                palette_library=library_rules,
-                palette_context=palette_context,
-            )
 
         output: dict[str, object] = {
             "kind": result.kind,
@@ -546,6 +509,135 @@ class MixBrowserFeatureApplication:
             }
             output["media_data"] = result.media_data
         return output
+
+    # @arch mix-browser.shp-frame-export-api service | en: Exports frames from a filesystem SHP or MIX entry | zh: 从文件系统 SHP 或 MIX 条目导出帧
+    def export_shp_frames_from_source(
+        self,
+        path: Path,
+        options: ShpFrameExportOptions,
+        *,
+        entry_id: int | None = None,
+        parent_entry_ids: tuple[int, ...] = (),
+        game_directory: Path | None = None,
+        palette_theater: str = "auto",
+        palette_library: tuple[tuple[Path, str], ...] = (),
+        palette_index: int | None = None,
+        name_game: str | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        cancellation_requested: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        result, source_name = self._load_preview_source(
+            path,
+            entry_id=entry_id,
+            parent_entry_ids=parent_entry_ids,
+            game_directory=game_directory,
+            palette_theater=palette_theater,
+            palette_library=palette_library,
+            name_game=name_game,
+        )
+        return self.export_shp_frames_from_preview(
+            result,
+            source_name,
+            options,
+            palette_index=palette_index,
+            progress=progress,
+            cancellation_requested=cancellation_requested,
+        )
+
+    def export_shp_frames_from_preview(
+        self,
+        result: EntryPreviewResult,
+        source_name: str,
+        options: ShpFrameExportOptions,
+        *,
+        palette_index: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        cancellation_requested: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        from mix_browser.features.browser.shp_frame_export import (
+            ShpFrameExportOptions,
+            export_indexed_shp_frames,
+        )
+
+        if not isinstance(options, ShpFrameExportOptions):
+            raise ApplicationApiError("invalid_input", "SHP export options are invalid.")
+        return export_indexed_shp_frames(
+            result,
+            source_name,
+            palette_index,
+            options,
+            progress=progress,
+            cancellation_requested=cancellation_requested,
+        )
+
+    def _load_preview_source(
+        self,
+        path: Path,
+        *,
+        entry_id: int | None,
+        parent_entry_ids: tuple[int, ...],
+        game_directory: Path | None,
+        palette_theater: str,
+        palette_library: tuple[tuple[Path, str], ...],
+        name_game: str | None,
+    ) -> tuple[EntryPreviewResult, str]:
+        from mix_browser.features.browser.asset_preview import (
+            PaletteLibraryRule,
+            load_entry_preview,
+            load_path_preview,
+        )
+
+        name_game = self._validate_name_game(name_game)
+        if palette_theater not in {"auto", "tem", "sno", "urb", "des", "lun", "ubn"}:
+            raise ApplicationApiError("invalid_input", f"Unsupported theater: {palette_theater}")
+        if entry_id is not None and not 0 <= entry_id <= 0xFFFFFFFF:
+            raise ApplicationApiError("invalid_input", "A MIX entry ID must be an unsigned 32-bit integer.")
+        library_rules = tuple(
+            PaletteLibraryRule(rule_path, pattern)
+            for rule_path, pattern in palette_library
+        )
+        if entry_id is None:
+            if parent_entry_ids:
+                raise ApplicationApiError(
+                    "invalid_input",
+                    "Parent entry IDs require a MIX archive entry ID.",
+                )
+            expanded_path = path.expanduser()
+            result = load_path_preview(
+                expanded_path,
+                game_directory,
+                palette_theater=palette_theater,
+                xcc_names_enabled=self._name_sources_enabled("xcc"),
+                community_names_enabled=self._name_sources_enabled("community"),
+                palette_library=library_rules,
+            )
+            return result, expanded_path.name
+
+        archive, archive_path, palette_context = self._load_archive_for_entry(
+            path,
+            parent_entry_ids,
+            name_game=name_game,
+        )
+        entry = next(
+            (item for item in archive.entries if item.file_id == entry_id),
+            None,
+        )
+        if entry is None:
+            raise ApplicationApiError(
+                "entry_not_found",
+                f"MIX entry 0x{entry_id:08X} was not found in {archive_path}.",
+            )
+        result = load_entry_preview(
+            archive,
+            entry,
+            game_directory,
+            palette_theater=palette_theater,
+            xcc_names_enabled=self._name_sources_enabled("xcc"),
+            community_names_enabled=self._name_sources_enabled("community"),
+            palette_library=library_rules,
+            palette_context=palette_context,
+        )
+        return result, entry.name or f"{entry_id:08X}.shp"
 
     def _make_search_root(
         self,

@@ -10,6 +10,8 @@ import zlib
 from collections.abc import Callable
 from pathlib import Path
 
+from PySide6.QtCore import QT_TRANSLATE_NOOP
+
 from mix_browser.features.archive.domain import (
     MixArchiveIndex,
     MixNameCandidate,
@@ -37,10 +39,29 @@ XCC_NAME_SOURCE = "XCC MIX name list (GPL-3.0)"
 COMMUNITY_NAME_SOURCE = "CnCNet Forums: Blade (2015-04-13)"
 DEFAULT_MIX_NAME_GAME = "ra2yr"
 MIX_NAME_GAME_GROUPS = (
-    ("td", "Tiberian Dawn (TD)", "Database 1"),
-    ("ra", "Red Alert (RA)", "Database 2"),
-    ("ts", "Tiberian Sun (TS)", "Database 3"),
-    ("ra2yr", "Red Alert 2 and Yuri's Revenge (RA2/YR)", "Database 4"),
+    (
+        "td",
+        QT_TRANSLATE_NOOP("MixNameGameLabel", "Tiberian Dawn (TD)"),
+        "Database 1",
+    ),
+    (
+        "ra",
+        QT_TRANSLATE_NOOP("MixNameGameLabel", "Red Alert (RA)"),
+        "Database 2",
+    ),
+    (
+        "ts",
+        QT_TRANSLATE_NOOP("MixNameGameLabel", "Tiberian Sun (TS)"),
+        "Database 3",
+    ),
+    (
+        "ra2yr",
+        QT_TRANSLATE_NOOP(
+            "MixNameGameLabel",
+            "Red Alert 2 and Yuri's Revenge (RA2/YR)",
+        ),
+        "Database 4",
+    ),
 )
 MIX_NAME_GAME_KEYS = tuple(key for key, _label, _group in MIX_NAME_GAME_GROUPS)
 _MIX_NAME_GAME_GROUP_BY_KEY = {

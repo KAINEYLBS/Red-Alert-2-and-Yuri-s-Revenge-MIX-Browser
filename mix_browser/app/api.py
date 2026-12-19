@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mix_browser.features.archive.api import MixArchiveApplication
 from mix_browser.features.archive.loader import MixArchiveLoader
@@ -12,6 +13,10 @@ from mix_browser.features.system_integration.api import SystemIntegrationApplica
 from mix_browser.shared.application_errors import ApplicationApiError
 
 __all__ = ["MixBrowserApplication"]
+
+if TYPE_CHECKING:
+    from mix_browser.features.browser.asset_preview import EntryPreviewResult
+    from mix_browser.features.browser.shp_frame_export import ShpFrameExportOptions
 
 
 # @arch mix-browser.application-api component | en: Composes feature application APIs for desktop and automation adapters | zh: 为桌面与自动化适配器装配功能应用 API
@@ -426,6 +431,54 @@ class MixBrowserApplication:
             palette_index=palette_index,
             encoding=encoding,
             name_game=name_game,
+        )
+
+    def export_shp_frames_from_source(
+        self,
+        path: Path,
+        options: ShpFrameExportOptions,
+        *,
+        entry_id: int | None = None,
+        parent_entry_ids: tuple[int, ...] = (),
+        game_directory: Path | None = None,
+        palette_theater: str = "auto",
+        palette_library: tuple[tuple[Path, str], ...] = (),
+        palette_index: int | None = None,
+        name_game: str | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        cancellation_requested: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        return self.browser.export_shp_frames_from_source(
+            path,
+            options,
+            entry_id=entry_id,
+            parent_entry_ids=parent_entry_ids,
+            game_directory=game_directory,
+            palette_theater=palette_theater,
+            palette_library=palette_library,
+            palette_index=palette_index,
+            name_game=name_game,
+            progress=progress,
+            cancellation_requested=cancellation_requested,
+        )
+
+    def export_shp_frames_from_preview(
+        self,
+        result: EntryPreviewResult,
+        source_name: str,
+        options: ShpFrameExportOptions,
+        *,
+        palette_index: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        cancellation_requested: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        return self.browser.export_shp_frames_from_preview(
+            result,
+            source_name,
+            options,
+            palette_index=palette_index,
+            progress=progress,
+            cancellation_requested=cancellation_requested,
         )
 
     def search(

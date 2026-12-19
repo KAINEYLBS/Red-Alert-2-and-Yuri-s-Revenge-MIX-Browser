@@ -11,8 +11,7 @@ from pathlib import Path
 
 from mix_browser.features.archive.dat_format import LOCAL_MIX_DATABASE_SIGNATURE
 from mix_browser.features.archive.type_detection import (
-    CONTENT_TYPE_SUFFIX_OVERRIDES,
-    detect_content_type_for_suffix,
+    detect_content_type,
 )
 
 try:
@@ -276,10 +275,6 @@ def _identify_entry_types(path: Path, data_start: int, entries: list[MixEntry]) 
         for entry in sorted(entries, key=lambda item: item.offset):
             raw_suffix = Path(entry.name).suffix.casefold() if entry.name else ""
             suffix = raw_suffix[1:].upper()
-            expected_content_type = CONTENT_TYPE_SUFFIX_OVERRIDES.get(raw_suffix)
-            if suffix and expected_content_type is None:
-                typed_by_id[entry.file_id] = replace(entry, file_type=suffix)
-                continue
             if entry.size <= 0:
                 typed_by_id[entry.file_id] = replace(
                     entry,
@@ -295,7 +290,7 @@ def _identify_entry_types(path: Path, data_start: int, entries: list[MixEntry]) 
                     archive.seek(data_start + entry.offset)
                     prefix = archive.read(pe_end)
             file_type = (
-                detect_content_type_for_suffix(prefix, entry.size, raw_suffix)
+                detect_content_type(prefix, entry.size)
                 or suffix
                 or None
             )

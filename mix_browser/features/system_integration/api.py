@@ -64,6 +64,30 @@ class SystemIntegrationApplication:
                 f"The Windows shell registration state could not be read: {exc}",
             ) from exc
 
+    def refresh_registered_icons(self) -> dict[str, object]:
+        """Refresh icons for integrations that are already registered."""
+        state = self.get_state()
+        if not bool(state.get("supported")):
+            return state
+        return self.configure(
+            directory_context_menu=bool(state.get("directory_context_menu")),
+            mix_context_menu=bool(state.get("mix_context_menu")),
+            mix_new_menu=bool(state.get("mix_new_menu")),
+            mix_file_association=bool(state.get("mix_file_association")),
+            container_file_associations=dict(
+                state.get("container_file_associations", {})
+            ),
+            container_file_context_menus=dict(
+                state.get("container_file_context_menus", {})
+            ),
+            file_context_mix_copy=bool(state.get("file_context_mix_copy")),
+            file_context_mix_move=bool(state.get("file_context_mix_move")),
+            container_file_extract_context_menus=dict(
+                state.get("container_file_extract_context_menus", {})
+            ),
+            context_menu_submenu=bool(state.get("context_menu_submenu")),
+        )
+
     def configure(
         self,
         *,

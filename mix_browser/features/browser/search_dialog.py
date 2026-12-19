@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -13,7 +14,6 @@ from PySide6.QtCore import (
     QRegularExpression,
     QT_TRANSLATE_NOOP,
     Qt,
-    QSignalBlocker,
     Signal,
     QUrl,
 )
@@ -21,51 +21,69 @@ from PySide6.QtGui import QAction, QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMenu,
-    QPushButton,
     QTableView,
     QVBoxLayout,
+    QWidget,
 )
 
 from mix_browser.features.browser.file_type_support import (
     ALL_BROWSER_TYPE_FILTERS,
+    CONFIGURABLE_BROWSER_TYPE_FILTERS,
+    DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS,
+    NON_ADJUSTABLE_BROWSER_TYPE_FILTERS,
     OTHER_FILE_TYPE_FILTER,
     browser_file_type_label,
-    browser_type_filter_label,
+    browser_type_filter_is_visible,
     browser_type_filter_key,
+)
+from mix_browser.features.browser.system_icons import browser_entry_icon
+from mix_browser.features.browser.type_filter_controls import (
+    BrowserTypeFilterControls,
+    VisibleFiltersDialog,
+)
+from mix_browser.shared.button_style import (
+    ApplicationDialogButtonBox as QDialogButtonBox,
+    ApplicationPushButton as QPushButton,
 )
 from mix_browser.features.browser.recursive_search import SearchHit, SearchOutcome
 from mix_browser.shared.interaction_help import InteractionHelpCatalog
+from mix_browser.shared.popup_controls import RoundedComboBox, RoundedMenu
 from mix_browser.shared.table_row_delegate import ApplicationTableRowDelegate
+from mix_browser.shared.window_chrome import ApplicationDialog as QDialog
 from mix_browser.shared.table_sorting import (
     ApplicationSortableTableView,
     reorder_model_rows_preserving_indexes,
     stable_multi_sort,
 )
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 
 
-# @arch mix-browser.search-results-model model | en: Filters recursive search hits by type and palette state | zh: 按文件类型与色盘状态筛选递归搜索结果
+# @arch mix-browser.search-results-model model | en: Filters recursive search hits by selected types and palette state | zh: 按已选文件类型与色盘状态筛选递归搜索结果
 class SearchResultsTableModel(QAbstractTableModel):
-    HEADERS = tuple(
-        QT_TRANSLATE_NOOP("SearchResultsTableModel", label)
-        for label in ("Relative path", "Type")
+    HEADERS = (
+        QT_TRANSLATE_NOOP("SearchResultsTableModel", "Relative path"),
+        QT_TRANSLATE_NOOP("SearchResultsTableModel", "Filename"),
+        QT_TRANSLATE_NOOP("SearchResultsTableModel", "Type"),
     )
-    OTHER_FILTER = OTHER_FILE_TYPE_FILTER
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._all_hits: tuple[SearchHit, ...] = ()
         self._filtered_hits: tuple[SearchHit, ...] = ()
         self._hits: tuple[SearchHit, ...] = ()
-        self._type_filter: str | None = None
+        self._type_filters = frozenset(ALL_BROWSER_TYPE_FILTERS)
+        self._visible_type_filters = frozenset(ALL_BROWSER_TYPE_FILTERS)
         self._fallback_palette_filter = False
+        self._search_query = ""
+        self._prioritize_exact_filename = False
+        self._streaming = False
+        self._sort_keys: tuple[tuple[int, Qt.SortOrder], ...] = (
+            (0, Qt.SortOrder.AscendingOrder),
+        )
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._hits)
@@ -93,8 +111,20 @@ class SearchResultsTableModel(QAbstractTableModel):
         return len(self._all_hits)
 
     @property
-    def type_filter(self) -> str | None:
-        return self._type_filter
+    def type_filters(self) -> frozenset[str]:
+        return self._type_filters
+
+    @property
+    def has_type_filter(self) -> bool:
+        return (
+            OTHER_FILE_TYPE_FILTER not in self._type_filters
+            or any(
+                type_filter not in self._type_filters
+                for type_filter in (
+                    self._visible_type_filters - NON_ADJUSTABLE_BROWSER_TYPE_FILTERS
+                )
+            )
+        )
 
     @property
     def fallback_palette_filter(self) -> bool:
@@ -106,21 +136,80 @@ class SearchResultsTableModel(QAbstractTableModel):
         self._apply_filters()
         self.endResetModel()
 
-    def available_type_filters(self) -> tuple[str, ...]:
-        return ALL_BROWSER_TYPE_FILTERS
+    def set_streaming(self, streaming: bool) -> None:
+        self._streaming = bool(streaming)
 
-    def present_type_filters(self) -> frozenset[str]:
-        values = {
-            browser_type_filter_key(hit.type_label, hit.relative_path)
-            for hit in self._all_hits
-        }
-        return frozenset(values)
+    def sort_current_rows(self) -> None:
+        sorted_hits = self._sorted_hits(self._filtered_hits)
+        if sorted_hits == list(self._hits):
+            self._filtered_hits = tuple(sorted_hits)
+            return
+        reorder_model_rows_preserving_indexes(
+            self,
+            self._hits,
+            sorted_hits,
+            lambda rows: self._replace_sorted_rows(rows),
+        )
 
-    def set_type_filter(self, type_filter: str | None) -> None:
-        if type_filter == self._type_filter:
+    def set_search_query(self, query: str, *, regular_expression: bool) -> None:
+        self._search_query = query.casefold()
+        self._prioritize_exact_filename = bool(query) and not regular_expression
+
+    def append_hits(self, hits: tuple[SearchHit, ...]) -> None:
+        if not hits:
+            return
+        visible_hits = tuple(hit for hit in hits if self._hit_is_visible(hit))
+        if not visible_hits:
+            self._all_hits = (*self._all_hits, *hits)
+            return
+        first_row = len(self._hits)
+        last_row = first_row + len(visible_hits) - 1
+        self.beginInsertRows(QModelIndex(), first_row, last_row)
+        self._all_hits = (*self._all_hits, *hits)
+        self._filtered_hits = (*self._filtered_hits, *visible_hits)
+        self._hits = (*self._hits, *visible_hits)
+        self.endInsertRows()
+        if self._streaming:
+            return
+        sorted_hits = self._sorted_hits(self._hits)
+        if sorted_hits != list(self._hits):
+            reorder_model_rows_preserving_indexes(
+                self,
+                self._hits,
+                sorted_hits,
+                lambda rows: self._replace_sorted_rows(rows),
+            )
+
+    def set_type_filters(self, type_filters: Iterable[str]) -> None:
+        selected = (
+            frozenset(type_filters) & frozenset(ALL_BROWSER_TYPE_FILTERS)
+        ) | NON_ADJUSTABLE_BROWSER_TYPE_FILTERS
+        self.set_filter_state(selected, self._visible_type_filters)
+
+    def set_visible_type_filters(self, visible_type_filters: Iterable[str]) -> None:
+        visible = (
+            frozenset(visible_type_filters)
+            & frozenset(CONFIGURABLE_BROWSER_TYPE_FILTERS)
+        ) | {OTHER_FILE_TYPE_FILTER}
+        self.set_filter_state(self._type_filters, visible)
+
+    def set_filter_state(
+        self,
+        type_filters: Iterable[str],
+        visible_type_filters: Iterable[str],
+    ) -> None:
+        selected = (
+            frozenset(type_filters) & frozenset(ALL_BROWSER_TYPE_FILTERS)
+        ) | NON_ADJUSTABLE_BROWSER_TYPE_FILTERS
+        visible = (
+            frozenset(visible_type_filters)
+            & frozenset(CONFIGURABLE_BROWSER_TYPE_FILTERS)
+        ) | {OTHER_FILE_TYPE_FILTER}
+        if selected == self._type_filters and visible == self._visible_type_filters:
             return
         self.beginResetModel()
-        self._type_filter = type_filter
+        self._type_filters = selected
+        self._visible_type_filters = visible
         self._apply_filters()
         self.endResetModel()
 
@@ -133,25 +222,42 @@ class SearchResultsTableModel(QAbstractTableModel):
         self.endResetModel()
 
     def _apply_filters(self) -> None:
-        hits = self._all_hits
-        if self._fallback_palette_filter:
-            hits = tuple(hit for hit in hits if hit.uses_fallback_palette is True)
-        if self._type_filter is None:
-            self._filtered_hits = hits
-        elif self._type_filter == self.OTHER_FILTER:
-            self._filtered_hits = tuple(
-                hit
-                for hit in hits
-                if browser_type_filter_key(hit.type_label, hit.relative_path)
-                == self.OTHER_FILTER
-            )
-        else:
-            self._filtered_hits = tuple(
-                hit
-                for hit in hits
-                if browser_type_filter_key(hit.type_label, hit.relative_path) == self._type_filter
-            )
-        self._hits = self._filtered_hits
+        self._filtered_hits = tuple(
+            hit for hit in self._all_hits if self._hit_is_visible(hit)
+        )
+        self._apply_sorted_hits()
+
+    def _apply_sorted_hits(self) -> None:
+        if self._streaming:
+            self._hits = self._filtered_hits
+            return
+        self._hits = tuple(self._sorted_hits(self._filtered_hits))
+
+    def _replace_sorted_rows(self, rows: list[SearchHit]) -> None:
+        self._filtered_hits = tuple(rows)
+        self._hits = tuple(rows)
+
+    def _sorted_hits(self, hits: Iterable[SearchHit]) -> list[SearchHit]:
+        sort_keys = self._sort_keys
+        if self._prioritize_exact_filename:
+            sort_keys = ((-1, Qt.SortOrder.AscendingOrder), *sort_keys)
+        return stable_multi_sort(hits, sort_keys, self._sort_key)
+
+    def _hit_is_visible(self, hit: SearchHit) -> bool:
+        if (
+            self._fallback_palette_filter
+            and hit.uses_fallback_palette is not True
+        ):
+            return False
+        type_filter = browser_type_filter_key(
+            hit.type_label,
+            hit.relative_path,
+        )
+        return browser_type_filter_is_visible(
+            type_filter,
+            self._visible_type_filters,
+            self._type_filters,
+        )
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
         if not 0 <= column < len(self.HEADERS):
@@ -162,23 +268,39 @@ class SearchResultsTableModel(QAbstractTableModel):
         self,
         sort_keys: tuple[tuple[int, Qt.SortOrder], ...],
     ) -> None:
-        hits = stable_multi_sort(
-            self._filtered_hits,
-            sort_keys,
-            self._sort_key,
+        self._prioritize_exact_filename = False
+        self._sort_keys = sort_keys or (
+            (0, Qt.SortOrder.AscendingOrder),
         )
+        if self._streaming:
+            return
+        hits = self._sorted_hits(self._filtered_hits)
+        if hits == list(self._hits):
+            self._filtered_hits = tuple(hits)
+            return
         reorder_model_rows_preserving_indexes(
             self,
             self._hits,
             hits,
-            lambda rows: setattr(self, "_hits", tuple(rows)),
+            lambda rows: self._replace_sorted_rows(rows),
         )
 
-    @staticmethod
-    def _sort_key(column: int, hit: SearchHit) -> str:
+    def _sort_key(self, column: int, hit: SearchHit) -> object:
+        if column == -1:
+            filename = hit.relative_path.rsplit("/", 1)[-1].casefold()
+            query = self._search_query
+            exact_filename = filename == query
+            if not exact_filename and "." not in query:
+                exact_filename = filename.rpartition(".")[0] == query
+            return 0 if exact_filename else 1
         return (
-            hit.relative_path.casefold()
+            (hit.relative_path.casefold(), hit.relative_path)
             if column == 0
+            else (
+                hit.relative_path.rsplit("/", 1)[-1].casefold(),
+                hit.relative_path.rsplit("/", 1)[-1],
+            )
+            if column == 1
             else browser_file_type_label(hit.type_label, hit.relative_path).casefold()
         )
 
@@ -187,13 +309,19 @@ class SearchResultsTableModel(QAbstractTableModel):
             return None
         hit = self._hits[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return (
-                hit.relative_path
-                if index.column() == 0
-                else browser_file_type_label(hit.type_label, hit.relative_path)
-            )
+            if index.column() == 0:
+                return hit.relative_path
+            if index.column() == 1:
+                return hit.relative_path.rsplit("/", 1)[-1]
+            return browser_file_type_label(hit.type_label, hit.relative_path)
         if role == Qt.ItemDataRole.ToolTipRole:
             return hit.relative_path
+        if role == Qt.ItemDataRole.DecorationRole and index.column() == 1:
+            return browser_entry_icon(
+                is_directory=False,
+                name=hit.relative_path.rsplit("/", 1)[-1],
+                file_type=hit.type_label,
+            )
         return None
 
     def headerData(
@@ -238,9 +366,11 @@ class _SearchResultsTableView(ApplicationSortableTableView):
 
 # @arch mix-browser.search-results-dialog component | en: Collects recursive search criteria and presents matching paths | zh: 收集递归搜索条件并显示匹配路径
 class SearchResultsDialog(QDialog):
-    search_requested = Signal(str, bool, bool)
+    search_requested = Signal(str, bool, bool, bool)
     result_selected = Signal(object)
     result_open_requested = Signal(object)
+    visible_type_filters_changed = Signal(object)
+    exact_name_stop_changed = Signal(bool)
     copy_context_changed = Signal(object)
     result_drag_requested = Signal(object)
     drag_cancelled = Signal()
@@ -253,6 +383,8 @@ class SearchResultsDialog(QDialog):
         developer_tools_enabled: bool = False,
         copy_action: QAction,
         interaction_help: InteractionHelpCatalog | None = None,
+        visible_type_filters: Iterable[str] | None = None,
+        stop_on_exact_name_match: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(self.tr("Search from Root"))
@@ -261,20 +393,30 @@ class SearchResultsDialog(QDialog):
         self.selected_hit: SearchHit | None = None
         self.developer_tools_enabled = developer_tools_enabled
         self.copy_action = copy_action
+        self._interaction_help = interaction_help
 
         self.root_label = QLabel(self.tr("Root: {0}").format(root_label), self)
         self.root_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.root_label.setWordWrap(True)
         self.query_field = QLineEdit(self)
         self.query_field.setClearButtonEnabled(True)
-        self.query_field.setPlaceholderText(
+        placeholder = (
+            self.tr("Search names and paths (optional for fallback palette filter)")
+            if developer_tools_enabled
+            else self.tr("Search names and relative paths")
+        )
+        self.query_field.setPlaceholderText(placeholder)
+        self.regex_toggle = QCheckBox(self.tr("Regular expression"), self)
+        self.exact_name_stop_checkbox = QCheckBox(
+            self.tr("Stop after an exact filename match"),
+            self,
+        )
+        self.exact_name_stop_checkbox.setChecked(stop_on_exact_name_match)
+        self.exact_name_stop_checkbox.setToolTip(
             self.tr(
-                "Search names and paths (optional for fallback palette filter)"
-                if developer_tools_enabled
-                else "Search names and relative paths"
+                "Stop only when the search matches the entire result filename, including its extension."
             )
         )
-        self.regex_toggle = QCheckBox(self.tr("Regular expression"), self)
         self.search_button = QPushButton(self.tr("Search"), self)
         self.search_button.setDefault(True)
         search_row = QHBoxLayout()
@@ -289,14 +431,29 @@ class SearchResultsDialog(QDialog):
             if developer_tools_enabled
             else self.tr("Enter a search term.")
         )
+        self._visible_type_filters = (
+            set(DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS)
+            if visible_type_filters is None
+            else set(visible_type_filters)
+            & set(CONFIGURABLE_BROWSER_TYPE_FILTERS)
+        )
+        self._visible_type_filters.add(OTHER_FILE_TYPE_FILTER)
         self.model = SearchResultsTableModel(self)
+        self.model.set_visible_type_filters(self._visible_type_filters)
         self.model.modelAboutToBeReset.connect(self._clear_selected_hit)
-        self.type_filter_label = QLabel(self.tr("File type:"), self)
-        self.type_filter_combo = QComboBox(self)
-        self.type_filter_combo.addItem(self.tr("All types"), None)
-        self.type_filter_combo.currentIndexChanged.connect(self._on_type_filter_changed)
+        self.type_filter_controls = BrowserTypeFilterControls(
+            self,
+            visible_filter_types=self._visible_type_filters,
+            locked_filter_types=NON_ADJUSTABLE_BROWSER_TYPE_FILTERS,
+        )
+        self.type_filter_controls.filters_changed.connect(
+            self._on_type_filters_changed
+        )
+        self.type_filter_controls.visible_filters_requested.connect(
+            self._open_visible_filters_dialog
+        )
         self.palette_filter_label = QLabel(self.tr("Palette:"), self)
-        self.palette_filter_combo = QComboBox(self)
+        self.palette_filter_combo = RoundedComboBox(self)
         self.palette_filter_combo.addItem(self.tr("All palettes"), False)
         self.palette_filter_combo.addItem(
             self.tr("Fallback grayscale only"),
@@ -307,17 +464,22 @@ class SearchResultsDialog(QDialog):
         self.palette_filter_combo.currentIndexChanged.connect(
             self._on_palette_filter_changed
         )
-        type_filter_row = QHBoxLayout()
-        type_filter_row.addStretch(1)
-        type_filter_row.addWidget(self.palette_filter_label)
-        type_filter_row.addWidget(self.palette_filter_combo)
-        type_filter_row.addWidget(self.type_filter_label)
-        type_filter_row.addWidget(self.type_filter_combo)
+        self.palette_filter_controls = QWidget(self)
+        palette_filter_layout = QHBoxLayout(self.palette_filter_controls)
+        palette_filter_layout.setContentsMargins(0, 0, 0, 0)
+        palette_filter_layout.setSpacing(6)
+        palette_filter_layout.addWidget(self.palette_filter_label)
+        palette_filter_layout.addWidget(self.palette_filter_combo)
+        self.type_filter_controls.filter_actions_layout.insertWidget(
+            0,
+            self.palette_filter_controls,
+        )
         self.table = _SearchResultsTableView(
             self,
             interaction_help=interaction_help,
         )
         self.table.setModel(self.model)
+        install_shape_aware_scrollbars(self.table)
         self.table.addAction(copy_action)
         self.table.setDragEnabled(True)
         self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
@@ -337,12 +499,17 @@ class SearchResultsDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setSectionResizeMode(
             0,
-            QHeaderView.ResizeMode.Stretch,
+            QHeaderView.ResizeMode.Interactive,
         )
         self.table.horizontalHeader().setSectionResizeMode(
             1,
+            QHeaderView.ResizeMode.Stretch,
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            2,
             QHeaderView.ResizeMode.ResizeToContents,
         )
+        self.table.horizontalHeader().resizeSection(0, 620)
         self.table.selectionModel().currentChanged.connect(
             self._on_current_result_changed
         )
@@ -353,27 +520,44 @@ class SearchResultsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self.root_label)
         layout.addLayout(search_row)
+        layout.addWidget(self.exact_name_stop_checkbox)
         layout.addWidget(self.status_label)
-        layout.addLayout(type_filter_row)
+        layout.addWidget(self.type_filter_controls)
         layout.addWidget(self.table, 1)
         layout.addWidget(buttons)
         self.search_button.clicked.connect(self._request_search)
         self.query_field.returnPressed.connect(self._request_search)
-        self._refresh_type_filter_options()
+        self.exact_name_stop_checkbox.toggled.connect(
+            self.exact_name_stop_changed
+        )
+
+    def set_stop_on_exact_name_match(self, enabled: bool) -> None:
+        self.exact_name_stop_checkbox.setChecked(bool(enabled))
 
     def set_search_running(self, running: bool) -> None:
+        self.model.set_streaming(running)
         self.query_field.setEnabled(not running)
         self.regex_toggle.setEnabled(not running)
         self.search_button.setEnabled(not running)
         self.palette_filter_combo.setEnabled(not running)
+        self.exact_name_stop_checkbox.setEnabled(not running)
         if running:
             self.model.set_hits(())
             self._set_status_summary(self.tr("Searching from the root..."))
 
+    def append_search_hits(self, hits: tuple[SearchHit, ...]) -> None:
+        if not hits:
+            return
+        self.model.append_hits(hits)
+        self._set_status_summary(
+            self.tr("Searching from the root... {0:,} results found").format(
+                self.model.total_count
+            )
+        )
+
     def show_outcome(self, outcome: SearchOutcome) -> None:
         self.set_search_running(False)
         self.model.set_hits(outcome.hits)
-        self._refresh_type_filter_options()
         self._refresh_palette_filter_options()
         if outcome.error:
             self._set_status_summary(
@@ -383,6 +567,8 @@ class SearchResultsDialog(QDialog):
         status = self.tr("{0:,} results").format(len(outcome.hits))
         if outcome.cancelled:
             status += self.tr("; search cancelled, showing partial results")
+        if outcome.exact_match_stopped:
+            status += self.tr("; stopped after an exact filename match")
         if outcome.truncated:
             status += self.tr(
                 "; some nested MIX branches were skipped to prevent excessive recursion"
@@ -397,33 +583,40 @@ class SearchResultsDialog(QDialog):
 
     def show_search_error(self, message: str) -> None:
         self.set_search_running(False)
+        self.model.sort_current_rows()
         self._set_status_summary(self.tr("Search failed: {0}").format(message))
 
-    def _refresh_type_filter_options(self) -> None:
-        selected_filter = self.model.type_filter
-        present_filters = self.model.present_type_filters()
-        if selected_filter is not None and selected_filter not in present_filters:
-            selected_filter = None
-            self.model.set_type_filter(None)
-        blocker = QSignalBlocker(self.type_filter_combo)
-        self.type_filter_combo.clear()
-        self.type_filter_combo.addItem(self.tr("All types"), None)
-        for type_filter in self.model.available_type_filters():
-            label = browser_type_filter_label(type_filter)
-            self.type_filter_combo.addItem(label, type_filter)
-            item = self.type_filter_combo.model().item(self.type_filter_combo.count() - 1)
-            item.setEnabled(type_filter in present_filters)
-        selected_index = self.type_filter_combo.findData(selected_filter)
-        self.type_filter_combo.setCurrentIndex(max(0, selected_index))
-        del blocker
-        self.model.set_type_filter(self.type_filter_combo.currentData())
+    def set_visible_type_filters(self, visible_type_filters: Iterable[str]) -> None:
+        visible = (
+            set(visible_type_filters) & set(CONFIGURABLE_BROWSER_TYPE_FILTERS)
+        )
+        visible.add(OTHER_FILE_TYPE_FILTER)
+        if visible == self._visible_type_filters:
+            return
+
+        self._visible_type_filters = visible
+        self.type_filter_controls.set_visible_filter_types(visible)
+        self.model.set_filter_state(
+            self.type_filter_controls.checked_filter_types,
+            visible,
+        )
         self._refresh_status_label()
+        self.visible_type_filters_changed.emit(frozenset(visible))
+
+    def _open_visible_filters_dialog(self) -> None:
+        dialog = VisibleFiltersDialog(
+            self._visible_type_filters,
+            self,
+            self._interaction_help,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.set_visible_type_filters(dialog.visible_type_filters())
 
     def _refresh_palette_filter_options(self) -> None:
         self._refresh_status_label()
 
-    def _on_type_filter_changed(self, _index: int) -> None:
-        self.model.set_type_filter(self.type_filter_combo.currentData())
+    def _on_type_filters_changed(self, type_filters: Iterable[str]) -> None:
+        self.model.set_type_filters(type_filters)
         self._refresh_status_label()
 
     def _on_palette_filter_changed(self, _index: int) -> None:
@@ -439,7 +632,7 @@ class SearchResultsDialog(QDialog):
     def _refresh_status_label(self) -> None:
         summary = self._status_summary
         if (
-            (self.model.type_filter is not None or self.model.fallback_palette_filter)
+            (self.model.has_type_filter or self.model.fallback_palette_filter)
             and self.model.total_count
         ):
             summary += self.tr("; showing {0:,} of {1:,}").format(
@@ -472,10 +665,15 @@ class SearchResultsDialog(QDialog):
                 return
         self.selected_hit = None
         self.set_search_running(True)
+        self.model.set_search_query(
+            query,
+            regular_expression=self.regex_toggle.isChecked(),
+        )
         self.search_requested.emit(
             query,
             self.regex_toggle.isChecked(),
             fallback_only,
+            self.exact_name_stop_checkbox.isChecked(),
         )
 
     def _on_current_result_changed(
@@ -583,7 +781,7 @@ class SearchResultsDialog(QDialog):
         if hit is None:
             return
 
-        menu = QMenu(self)
+        menu = RoundedMenu(parent=self)
         open_action = menu.addAction(self.tr("Open\tEnter or double-click"))
         menu.addAction(self.copy_action)
         menu.addSeparator()

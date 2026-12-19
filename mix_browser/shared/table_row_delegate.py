@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QModelIndex, QRect, Qt
 from PySide6.QtGui import (
     QBrush,
@@ -13,12 +15,27 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QStyle,
-    QStyleOptionButton,
     QStyleOptionViewItem,
     QStyledItemDelegate,
     QTableView,
 )
+
+from mix_browser.shared.checkable_selection import install_checkable_item_drag
 from mix_browser.shared.semantic_colors import color_with_text_contrast
+from mix_browser.shared.table_style import (
+    TABLE_ALTERNATE_BACKGROUND_COLOR,
+    TABLE_BACKGROUND_COLOR,
+    TABLE_ITEM_HORIZONTAL_PADDING,
+    TABLE_SELECTION_BACKGROUND_COLOR,
+    TABLE_SELECTION_TEXT_COLOR,
+    TABLE_TEXT_COLOR,
+)
+
+_CHECKBOX_CHECK_ICON_PATH = (
+    Path(__file__).resolve().parents[1] / "data" / "icons" / "check-white.svg"
+).as_posix()
+_CHECKBOX_INDICATOR_SIZE = 12
+_CHECKBOX_CHECK_ICON: QIcon | None = None
 
 
 # @arch mix-browser.application-table-row-delegate component | en: Paints unified table row states and adjusts item colors to maintain readable contrast | zh: 绘制统一的表格行状态，并调整项颜色以保持可读对比度
@@ -26,6 +43,7 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
     def __init__(self, view: QAbstractItemView) -> None:
         super().__init__(view)
         self._view: QAbstractItemView | None = view
+        install_checkable_item_drag(view, row_wide=False)
         self._viewport = view.viewport()
         self._hovered_row = -1
         self._visible_row_parities: tuple[int, ...] | None = None
@@ -129,6 +147,7 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
         if view is None or not index.isValid():
             return
 
+        is_table_view = isinstance(view, QTableView)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setClipRect(option.rect)
@@ -145,11 +164,21 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
                 and self._visible_row_parity(index.row())
                 else QPalette.ColorRole.Base
             )
-            painter.fillRect(option.rect, option.palette.color(background_role))
+            if is_table_view:
+                background_color = (
+                    TABLE_ALTERNATE_BACKGROUND_COLOR
+                    if background_role == QPalette.ColorRole.AlternateBase
+                    else TABLE_BACKGROUND_COLOR
+                )
+                painter.fillRect(option.rect, QColor(background_color))
+            else:
+                painter.fillRect(option.rect, option.palette.color(background_role))
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        hovered = index.row() == self._hovered_row
-        if selected or hovered:
+        hovered = not is_table_view and index.row() == self._hovered_row
+        if is_table_view and selected:
+            painter.fillRect(option.rect, QColor(TABLE_SELECTION_BACKGROUND_COLOR))
+        elif selected or hovered:
             highlight = option.palette.color(QPalette.ColorRole.Highlight)
             border = QColor(highlight)
             if selected:
@@ -170,9 +199,17 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(row_rect, 5, 5)
 
         text = index.data(Qt.ItemDataRole.DisplayRole)
-        text_rect = option.rect.adjusted(8, 0, -8, 0)
+        horizontal_padding = TABLE_ITEM_HORIZONTAL_PADDING if is_table_view else 8
+        text_rect = option.rect.adjusted(
+            horizontal_padding,
+            0,
+            -horizontal_padding,
+            0,
+        )
+        check_state = index.data(Qt.ItemDataRole.CheckStateRole)
         if (
             index.flags() & Qt.ItemFlag.ItemIsUserCheckable
+            and check_state is not None
             and option.widget is not None
         ):
             self._paint_check_indicator(painter, option, index)
@@ -201,8 +238,15 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
         if text is not None:
             foreground = index.data(Qt.ItemDataRole.ForegroundRole)
             if foreground is None:
-                color_role = QPalette.ColorRole.Text
-                painter.setPen(option.palette.color(color_role))
+                if is_table_view:
+                    text_color = (
+                        TABLE_SELECTION_TEXT_COLOR
+                        if selected
+                        else TABLE_TEXT_COLOR
+                    )
+                    painter.setPen(QColor(text_color))
+                else:
+                    painter.setPen(option.palette.color(QPalette.ColorRole.Text))
             elif isinstance(foreground, QColor):
                 background_color = self._effective_text_background(
                     index,
@@ -263,9 +307,18 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
                 and self._visible_row_parity(index.row())
                 else QPalette.ColorRole.Base
             )
-            color = option.palette.color(role)
+            if isinstance(view, QTableView):
+                color = QColor(
+                    TABLE_ALTERNATE_BACKGROUND_COLOR
+                    if role == QPalette.ColorRole.AlternateBase
+                    else TABLE_BACKGROUND_COLOR
+                )
+            else:
+                color = option.palette.color(role)
 
         if selected:
+            if isinstance(self._view, QTableView):
+                return QColor(TABLE_SELECTION_BACKGROUND_COLOR)
             return self._selected_row_background(option.palette)
         if hovered:
             highlight = option.palette.color(QPalette.ColorRole.Highlight)
@@ -283,31 +336,52 @@ class ApplicationTableRowDelegate(QStyledItemDelegate):
             style_option,
             widget,
         )
-        check_option = QStyleOptionButton()
-        check_option.rect = check_rect
-        check_option.palette = style_option.palette
-        check_option.state = QStyle.StateFlag.State_None
-        if option.state & QStyle.StateFlag.State_Enabled:
-            check_option.state |= QStyle.StateFlag.State_Enabled
-        if option.state & QStyle.StateFlag.State_MouseOver:
-            check_option.state |= QStyle.StateFlag.State_MouseOver
         raw_check_state = index.data(Qt.ItemDataRole.CheckStateRole)
         try:
             check_state = Qt.CheckState(raw_check_state)
         except (TypeError, ValueError):
             check_state = Qt.CheckState.Unchecked
-        if check_state == Qt.CheckState.Checked:
-            check_option.state |= QStyle.StateFlag.State_On
-        elif check_state == Qt.CheckState.PartiallyChecked:
-            check_option.state |= QStyle.StateFlag.State_NoChange
+
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        selected = check_state != Qt.CheckState.Unchecked
+        if selected and enabled:
+            fill = QColor("#0f766e")
+            border = QColor("#0b5d57")
+        elif selected:
+            fill = QColor("#b8c7c5")
+            border = QColor("#a7b5b6")
+        elif not enabled:
+            fill = QColor("#edf1f1")
+            border = QColor("#d7dfe6")
+        elif hovered:
+            fill = QColor("#edf4f3")
+            border = QColor("#0f766e")
         else:
-            check_option.state |= QStyle.StateFlag.State_Off
-        widget.style().drawPrimitive(
-            QStyle.PrimitiveElement.PE_IndicatorCheckBox,
-            check_option,
-            painter,
-            widget,
-        )
+            fill = QColor("#ffffff")
+            border = QColor("#475569")
+
+        indicator = QRect(0, 0, _CHECKBOX_INDICATOR_SIZE, _CHECKBOX_INDICATOR_SIZE)
+        indicator.moveCenter(check_rect.center())
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(fill)
+        painter.drawRect(indicator)
+        if check_state == Qt.CheckState.Checked:
+            global _CHECKBOX_CHECK_ICON
+            if _CHECKBOX_CHECK_ICON is None:
+                _CHECKBOX_CHECK_ICON = QIcon(_CHECKBOX_CHECK_ICON_PATH)
+            _CHECKBOX_CHECK_ICON.paint(painter, indicator)
+        elif check_state == Qt.CheckState.PartiallyChecked:
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawLine(
+                indicator.left() + 3,
+                indicator.center().y(),
+                indicator.right() - 3,
+                indicator.center().y(),
+            )
+        painter.restore()
 
     def _on_view_destroyed(self, _object=None) -> None:
         self._view = None

@@ -4,11 +4,9 @@ from html import escape
 
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -16,11 +14,18 @@ from PySide6.QtWidgets import (
 )
 
 from mix_browser import __version__
+from mix_browser.shared.button_style import ApplicationPushButton as QPushButton
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
 from mix_browser.shared.versioning import format_display_version
+from mix_browser.shared.window_chrome import ApplicationDialog as QDialog
 
 
-_PREVIOUS_RELEASE_VERSION = "1.2.2"
+_PREVIOUS_RELEASE_VERSION = "1.2.3"
 _RELEASE_HISTORY = (
+    (
+        "1.2.3",
+        "1.3.0b0",
+    ),
     (
         "1.2.2",
         "1.2.3",
@@ -122,6 +127,70 @@ class VersionUpdatesDialog(QDialog):
     def _current_release_notes(self) -> tuple[str, ...]:
         return (
             self.tr(
+                "Added SHP frame export as numbered PNG, BMP, or JPEG files, animated WebP or GIF, and multi-page TIFF. Choose frame ranges or exclusions, palettes, transparency, paired-shadow merging and tint, filename numbering and extensions, animation timing, and format quality or compression. The same export capability is available in the desktop app, CLI, and MCP."
+            ),
+            self.tr(
+                "Added an option to exclude SHP frames without image data from preview and frame-export ranges."
+            ),
+            self.tr(
+                "Added Art- and Rules-based SHP segment browsing and filtering in the main preview and frame export. It identifies animation ranges, action start frames, building states, and rubble; resolves theater variants and Art-to-Art references; and keeps unclassified frames under Other. Segment and facing multi-select and playback presets help define the preview or export range."
+            ),
+            self.tr(
+                "SHP preview playback now follows game timing and loopcount rules for the selected segments and facing, including infantry sequences, weapon firing cadence, and action/rest pairings. Playback order and loop handling can be selected for preview; speed levels are available for single-player and multiplayer, alongside custom speed and fixed-duration options."
+            ),
+            self.tr(
+                "Added animation timing details showing the relevant Art and Rules sections, with matching configuration lines highlighted."
+            ),
+            self.tr(
+                "Added a dedicated Developer Mode menu and moved the existing developer controls into its Developer Options dialog. The menu also adds an Art-to-Art reference checker that groups references by key, shows matching RA2 and YR configuration sections, and lets you search and jump to related assets. In the Windows executable, run RA2AYRMB.exe --developer-mode from Command Prompt or .\\RA2AYRMB.exe --developer-mode from PowerShell."
+            ),
+            self.tr(
+                "Standalone image files are now identified by their contents for preview, so supported images can be opened even when their file extension is misleading."
+            ),
+            self.tr(
+                "Corrected automatic palette matching for Art-to-Art references, theater-specific assets, and RA2/YR rules. Expanded palette-use categories, and limited version isolation to same-name matching."
+            ),
+            self.tr(
+                "Fixed game-directory palette cache reuse. The new Art/Rules segment-index upgrade check runs before its prompt or progress window, and rebuilds only after the user confirms."
+            ),
+            self.tr(
+                "Recursive search now streams results as they are found. Root search requires a complete filename match, including the extension; results sort more consistently, and directory listings keep folders before files."
+            ),
+            self.tr(
+                "Windows Explorer extraction now uses the configured MIX name database and selected game, so extracted entries use the chosen naming source."
+            ),
+            self.tr(
+                "Added a frame-number picker for direct SHP frame navigation. Preview transitions keep the previous asset visible while the next one loads."
+            ),
+            self.tr(
+                "Video preview switching now keeps the previous video visible until the next video is ready, reducing flashing during rapid changes."
+            ),
+            self.tr(
+                "Improved SHP shadow handling: paired shadow layouts are detected from frame data, and preview and export ranges keep shadow frames aligned."
+            ),
+            self.tr(
+                "Multi-select lists now support selecting items by dragging across rows, with larger row hit areas. When dropdown wheel changes are disabled, scrolling passes to the containing list or page."
+            ),
+            self.tr(
+                "Reworked the application-wide interface: typography, colors, tables and selection states, checkboxes, buttons, menus, popups, scrollbars, dialogs, title bars, window corners, and dim overlays now follow a consistent application style. Task completion is reported with toast notifications. Preferences and About dialogs resize to fit the active tab."
+            ),
+            self.tr(
+                "Added application log preferences with category controls and an in-app link to the log folder. Developer-mode launches require Application and Qt logging."
+            ),
+            self.tr(
+                "Concurrent progress tasks for one window now share a progress window and overlay while retaining each task's status, progress mode, and cancellation."
+            ),
+            self.tr(
+                "Updated the application, file type, and Windows Explorer icons; registered icons refresh when the application starts."
+            ),
+            self.tr(
+                "Project-authored code, documentation, and original assets use GPL-3.0-or-later. The Windows executable package remains under GPL-3.0 for the combined distribution."
+            ),
+        )
+
+    def _release_1_2_3_notes(self) -> tuple[str, ...]:
+        return (
+            self.tr(
                 "Fixed an issue where interacting with a preview in the first tab could leave it stale until the window lost focus."
             ),
             self.tr(
@@ -155,6 +224,7 @@ class VersionUpdatesDialog(QDialog):
         subtitle.setProperty("visualRole", "description")
         layout.addWidget(subtitle)
         browser = QTextBrowser(page)
+        install_shape_aware_scrollbars(browser)
         browser.setOpenExternalLinks(False)
         browser.setFrameShape(QFrame.Shape.NoFrame)
         browser.setHtml(
@@ -169,6 +239,7 @@ class VersionUpdatesDialog(QDialog):
         page = QWidget(self._pages)
         layout = QVBoxLayout(page)
         browser = QTextBrowser(page)
+        install_shape_aware_scrollbars(browser)
         browser.setOpenExternalLinks(False)
         browser.setFrameShape(QFrame.Shape.NoFrame)
         sections = []
@@ -191,6 +262,8 @@ class VersionUpdatesDialog(QDialog):
             return self._current_release_notes()
         if end_version == "1.2.2":
             return self._release_1_2_2_notes()
+        if end_version == "1.2.3":
+            return self._release_1_2_3_notes()
         if end_version == "1.2.1":
             return (
                 self.tr(

@@ -10,8 +10,6 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QMimeData,
     QModelIndex,
-    QRect,
-    QSignalBlocker,
     QSize,
     QTimer,
     Qt,
@@ -21,21 +19,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDrag, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
-    QDialog,
-    QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QLayout,
-    QLayoutItem,
-    QListWidget,
-    QListWidgetItem,
-    QMenu,
-    QPushButton,
-    QSizePolicy,
     QTableView,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -43,172 +29,22 @@ from PySide6.QtWidgets import (
 from mix_browser.features.browser.file_type_support import (
     CONFIGURABLE_BROWSER_TYPE_FILTERS,
     DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS,
-    DEFAULT_FLAT_BROWSER_TYPE_FILTERS,
-    FILTERABLE_BROWSER_TYPE_FILTERS,
     NON_ADJUSTABLE_BROWSER_TYPE_FILTERS,
     OTHER_FILE_TYPE_FILTER,
-    browser_type_filter_label,
     browser_type_filter_key,
 )
 from mix_browser.features.browser.table_model import MixEntryTableModel
-from mix_browser.shared.application_style import (
-    BROWSER_TOOLBAR_CONTROL_HEIGHT,
-    mark_menu_tool_button,
+from mix_browser.shared.interaction_help import (
+    InteractionHelpCatalog,
 )
-from mix_browser.shared.interaction_help import InteractionHelpCatalog
 from mix_browser.shared.table_row_delegate import ApplicationTableRowDelegate
 from mix_browser.shared.table_sorting import ApplicationSortableTableView
-
-
-# Qt Widgets has no built-in layout that wraps controls across rows.
-# @arch mix-browser.filter-flow-layout component | en: Wraps visible type filters to fit the available browser width | zh: 将可见类型筛选项自动换行以适应浏览器可用宽度
-class _FilterFlowLayout(QLayout):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._items: list[QLayoutItem] = []
-        self.setContentsMargins(0, 0, 0, 0)
-        self.setSpacing(8)
-
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            return self._items[index]
-        return None
-
-    def takeAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            return self._items.pop(index)
-        return None
-
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def expandingDirections(self) -> Qt.Orientations:
-        return Qt.Orientations()
-
-    def heightForWidth(self, width: int) -> int:
-        return self._do_layout(QRect(0, 0, width, 0), True)
-
-    def setGeometry(self, rect: QRect) -> None:
-        super().setGeometry(rect)
-        self._do_layout(rect, False)
-
-    def sizeHint(self) -> QSize:
-        return self.minimumSize()
-
-    def minimumSize(self) -> QSize:
-        size = QSize(0, 0)
-        for item in self._items:
-            if not item.isEmpty():
-                size = size.expandedTo(item.minimumSize())
-        left, top, right, bottom = self.getContentsMargins()
-        size += QSize(left + right, top + bottom)
-        return size
-
-    def _do_layout(self, rect: QRect, test_only: bool) -> int:
-        left, top, right, bottom = self.getContentsMargins()
-        x = rect.x() + left
-        y = rect.y() + top
-        right_edge = rect.x() + rect.width() - right
-        line_height = 0
-        has_item_on_line = False
-
-        for item in self._items:
-            if item.isEmpty():
-                continue
-            item_size = item.sizeHint()
-            if (
-                has_item_on_line
-                and x + item_size.width() > right_edge
-            ):
-                x = rect.x() + left
-                y += line_height + self.spacing()
-                line_height = 0
-                has_item_on_line = False
-
-            if not test_only:
-                item.setGeometry(
-                    QRect(x, y, item_size.width(), item_size.height())
-                )
-            x += item_size.width() + self.spacing()
-            line_height = max(line_height, item_size.height())
-            has_item_on_line = True
-
-        return y + line_height + bottom - rect.y()
-
-
-# @arch mix-browser.visible-filters component | en: Lets users choose which type filters appear above the browser list | zh: 供用户选择浏览器列表上方显示的类型筛选项
-class _VisibleFiltersDialog(QDialog):
-    def __init__(self, visible_type_filters: set[str], parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(self.tr("Visible Filters"))
-        self.resize(360, 440)
-
-        self.type_list = QListWidget(self)
-        primary_filter_types = ("Folder", "MIX") + tuple(
-            type_filter
-            for type_filter in DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS
-            if type_filter != OTHER_FILE_TYPE_FILTER
-        )
-        ordered_filter_types = primary_filter_types + tuple(
-            type_filter
-            for type_filter in CONFIGURABLE_BROWSER_TYPE_FILTERS
-            if type_filter not in primary_filter_types
-        ) + (OTHER_FILE_TYPE_FILTER,)
-        self._items: dict[str, QListWidgetItem] = {}
-        for type_filter in ordered_filter_types:
-            item = QListWidgetItem(browser_type_filter_label(type_filter))
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked
-                if type_filter in visible_type_filters
-                else Qt.CheckState.Unchecked
-            )
-            if type_filter == OTHER_FILE_TYPE_FILTER:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                item.setCheckState(Qt.CheckState.Checked)
-            self.type_list.addItem(item)
-            self._items[type_filter] = item
-
-        self.reset_button = QPushButton(self.tr("Reset"), self)
-        self.reset_button.clicked.connect(self._reset_to_defaults)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel,
-            self,
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        button_row = QHBoxLayout()
-        button_row.addWidget(self.reset_button)
-        button_row.addStretch(1)
-        button_row.addWidget(buttons)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(self.tr("Choose the filters shown above the list:"), self))
-        layout.addWidget(self.type_list, 1)
-        layout.addLayout(button_row)
-
-    def visible_type_filters(self) -> set[str]:
-        return {
-            type_filter
-            for type_filter, item in self._items.items()
-            if item.checkState() == Qt.CheckState.Checked
-        }
-
-    def _reset_to_defaults(self) -> None:
-        defaults = set(DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS)
-        for type_filter, item in self._items.items():
-            item.setCheckState(
-                Qt.CheckState.Checked
-                if type_filter in defaults
-                else Qt.CheckState.Unchecked
-            )
+from mix_browser.shared.scrollbar import install_shape_aware_scrollbars
+from mix_browser.shared.window_chrome import ApplicationDialog as QDialog
+from mix_browser.features.browser.type_filter_controls import (
+    BrowserTypeFilterControls,
+    VisibleFiltersDialog,
+)
 
 
 # @arch mix-browser.entry-table-view component | en: Preserves browser selections during copy drags and excludes DAT rows from MIX multiselection | zh: 拖拽复制时保留浏览表格选中项，并禁止 MIX 内的 DAT 进入多选
@@ -364,8 +200,10 @@ class EntryTable(QWidget):
     ) -> None:
         super().__init__(parent)
         self.source_model = source_model
+        self._interaction_help = interaction_help
         self.table = _EntryTableView(self, interaction_help=interaction_help)
         self.table.setModel(source_model)
+        install_shape_aware_scrollbars(self.table)
         self.table.setDragEnabled(True)
         self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.table.setDefaultDropAction(Qt.DropAction.CopyAction)
@@ -402,97 +240,22 @@ class EntryTable(QWidget):
         self.table.setMinimumWidth(360)
 
         self._visible_type_filters = set(DEFAULT_VISIBLE_BROWSER_TYPE_FILTERS)
-        self._enabled_type_filters = set(FILTERABLE_BROWSER_TYPE_FILTERS) | {
-            OTHER_FILE_TYPE_FILTER
-        } | set(NON_ADJUSTABLE_BROWSER_TYPE_FILTERS)
-        self._type_filter_checkboxes = {}
         self._row_type_filters: tuple[str, ...] = ()
-        self.filter_options_widget = QWidget(self)
-        self.filter_options_layout = _FilterFlowLayout(self.filter_options_widget)
-        self.filter_options_layout.setContentsMargins(0, 0, 0, 0)
-        ordered_filter_types = tuple(
-            type_filter
-            for type_filter in DEFAULT_FLAT_BROWSER_TYPE_FILTERS
-            if type_filter != OTHER_FILE_TYPE_FILTER
-        ) + tuple(
-            type_filter
-            for type_filter in FILTERABLE_BROWSER_TYPE_FILTERS
-            if type_filter not in DEFAULT_FLAT_BROWSER_TYPE_FILTERS
+        self.type_filter_controls = BrowserTypeFilterControls(
+            self,
+            visible_filter_types=self._visible_type_filters,
+            locked_filter_types=NON_ADJUSTABLE_BROWSER_TYPE_FILTERS,
         )
-        for type_filter in (
-            "Folder",
-            "MIX",
-            *ordered_filter_types,
-            OTHER_FILE_TYPE_FILTER,
-        ):
-            checkbox = QCheckBox(
-                browser_type_filter_label(type_filter),
-                self.filter_options_widget,
-            )
-            checkbox.setFixedHeight(BROWSER_TOOLBAR_CONTROL_HEIGHT)
-            checkbox.setChecked(True)
-            checkbox.setVisible(type_filter in self._visible_type_filters)
-            if type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS:
-                checkbox.setEnabled(False)
-            checkbox.toggled.connect(
-                lambda checked, selected_type=type_filter: self._on_type_filter_toggled(
-                    selected_type,
-                    checked,
-                )
-            )
-            self.filter_options_layout.addWidget(checkbox)
-            self._type_filter_checkboxes[type_filter] = checkbox
-
-        self.filter_options_widget.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
+        self.type_filter_controls.filters_changed.connect(
+            self._on_type_filters_changed
         )
-
-        self.filter_selection_button = QToolButton(self)
-        self.filter_selection_button.setText(self.tr("Filter selection..."))
-        self.filter_selection_button.setPopupMode(
-            QToolButton.ToolButtonPopupMode.InstantPopup
+        self.type_filter_controls.visible_filters_requested.connect(
+            self._open_visible_filters_dialog
         )
-        self.filter_selection_menu = QMenu(self.filter_selection_button)
-        check_all_action = self.filter_selection_menu.addAction(
-            self.tr("Check all shown filters")
+        self.filter_selection_button = (
+            self.type_filter_controls.filter_selection_button
         )
-        uncheck_all_action = self.filter_selection_menu.addAction(
-            self.tr("Uncheck all shown filters")
-        )
-        check_all_action.triggered.connect(
-            lambda _checked=False: self._set_visible_filter_states(True)
-        )
-        uncheck_all_action.triggered.connect(
-            lambda _checked=False: self._set_visible_filter_states(False)
-        )
-        self.filter_selection_button.setMenu(self.filter_selection_menu)
-        self.filter_selection_button.setToolTip(
-            self.tr("Set the checked state of all filters shown above the list")
-        )
-        mark_menu_tool_button(self.filter_selection_button)
-
-        self.visible_filters_button = QPushButton(self.tr("Visible filters..."), self)
-        self.visible_filters_button.clicked.connect(self._open_visible_filters_dialog)
-        filter_button_width = max(
-            self.filter_selection_button.sizeHint().width(),
-            self.visible_filters_button.sizeHint().width(),
-        )
-        self.filter_selection_button.setFixedSize(
-            filter_button_width,
-            BROWSER_TOOLBAR_CONTROL_HEIGHT,
-        )
-        self.visible_filters_button.setFixedSize(
-            filter_button_width,
-            BROWSER_TOOLBAR_CONTROL_HEIGHT,
-        )
-        self.filter_actions_widget = QWidget(self)
-        self.filter_actions_layout = QHBoxLayout(self.filter_actions_widget)
-        self.filter_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.filter_actions_layout.setSpacing(6)
-        self.filter_actions_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        self.filter_actions_layout.addWidget(self.filter_selection_button)
-        self.filter_actions_layout.addWidget(self.visible_filters_button)
+        self.filter_selection_menu = self.type_filter_controls.filter_selection_menu
 
         source_model.modelReset.connect(self._refresh_type_filter_state)
         source_model.rowsInserted.connect(self._refresh_type_filter_state)
@@ -504,12 +267,8 @@ class EntryTable(QWidget):
         filter_row.setContentsMargins(0, 0, 0, 0)
         filter_row.setSpacing(6)
         filter_row.addWidget(
-            self.filter_options_widget,
+            self.type_filter_controls,
             1,
-        )
-        filter_row.addWidget(
-            self.filter_actions_widget,
-            0,
             Qt.AlignmentFlag.AlignTop,
         )
 
@@ -535,21 +294,8 @@ class EntryTable(QWidget):
         visible = set(visible_type_filters) & supported_types
         visible.add(OTHER_FILE_TYPE_FILTER)
         previous_visible = self._visible_type_filters
-        changed_types = previous_visible ^ visible
         self._visible_type_filters = visible
-
-        for type_filter in changed_types:
-            self._enabled_type_filters.add(type_filter)
-            checkbox = self._type_filter_checkboxes.get(type_filter)
-            if checkbox is not None:
-                blocker = QSignalBlocker(checkbox)
-                checkbox.setChecked(True)
-                del blocker
-
-        for type_filter, checkbox in self._type_filter_checkboxes.items():
-            checkbox.setVisible(type_filter in visible)
-        self.filter_options_layout.invalidate()
-        self.filter_options_widget.updateGeometry()
+        self.type_filter_controls.set_visible_filter_types(visible)
         self._apply_type_filters()
         if visible != previous_visible:
             self.filter_changed.emit()
@@ -569,13 +315,7 @@ class EntryTable(QWidget):
             str(name or ""),
         )
 
-    def _on_type_filter_toggled(self, type_filter: str, checked: bool) -> None:
-        if type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS:
-            return
-        if checked:
-            self._enabled_type_filters.add(type_filter)
-        else:
-            self._enabled_type_filters.discard(type_filter)
+    def _on_type_filters_changed(self, _checked_types: object) -> None:
         self._apply_type_filters()
         self.filter_changed.emit()
 
@@ -585,55 +325,24 @@ class EntryTable(QWidget):
             self._type_filter_for_row(row)
             for row in range(self.source_model.rowCount())
         )
-        for type_filter, checkbox in self._type_filter_checkboxes.items():
-            checkbox.setVisible(type_filter in self._visible_type_filters)
-            if type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS:
-                blocker = QSignalBlocker(checkbox)
-                checkbox.setChecked(True)
-                del blocker
-                checkbox.setEnabled(False)
-            else:
-                checkbox.setEnabled(True)
-        self.filter_options_layout.invalidate()
-        self.filter_options_widget.updateGeometry()
         self._apply_type_filters()
         if self.visible_row_count != previous_visible_count:
             self.filter_changed.emit()
 
     def _open_visible_filters_dialog(self) -> None:
-        dialog = _VisibleFiltersDialog(self._visible_type_filters, self)
+        dialog = VisibleFiltersDialog(
+            self._visible_type_filters,
+            self,
+            self._interaction_help,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.set_visible_type_filters(dialog.visible_type_filters())
 
-    def _set_visible_filter_states(self, checked: bool) -> None:
-        changed = False
-        for type_filter, checkbox in self._type_filter_checkboxes.items():
-            if (
-                type_filter not in self._visible_type_filters
-                or type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS
-            ):
-                continue
-            if checkbox.isChecked() == checked:
-                continue
-            blocker = QSignalBlocker(checkbox)
-            checkbox.setChecked(checked)
-            del blocker
-            if checked:
-                self._enabled_type_filters.add(type_filter)
-            else:
-                self._enabled_type_filters.discard(type_filter)
-            changed = True
-
-        if changed:
-            self._apply_type_filters()
-            self.filter_changed.emit()
-
     def _is_row_type_visible(self, type_filter: str) -> bool:
-        if type_filter in NON_ADJUSTABLE_BROWSER_TYPE_FILTERS:
-            return True
-        if type_filter not in self._visible_type_filters:
-            type_filter = OTHER_FILE_TYPE_FILTER
-        return type_filter in self._enabled_type_filters
+        return self.type_filter_controls.is_type_filter_visible(
+            type_filter,
+            self._visible_type_filters,
+        )
 
     def _on_filter_selection_changed(self, *_args) -> None:
         if not self._applying_type_filters:

@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import QT_TRANSLATE_NOOP
+
 from mix_browser.features.archive.domain import EMPTY_MIX_ARCHIVE_HEADER
 from mix_browser.features.archive.type_detection import MIX_CONTAINER_SUFFIXES
 from mix_browser.shared.application_identity import APPLICATION_DISPLAY_NAME
@@ -45,7 +47,24 @@ _REGISTRATION_OWNER = "RA2AYRMBRegistration"
 _MIX_SHELL_NEW_OWNER = "RA2AYRMBRegistration"
 _MIX_NEW_EXTENSION_DEFAULT_OWNER = "RA2AYRMBNewMenuDefault"
 _MIX_SHELL_NEW_MENU_TEXT = "MIX archive"
+_SHELL_BROWSE_LABEL = QT_TRANSLATE_NOOP(
+    "WindowsShellRegistry",
+    "Browse with {0}",
+)
+_SHELL_CREATE_COPY_LABEL = QT_TRANSLATE_NOOP(
+    "WindowsShellRegistry",
+    "Create MIX here and copy selected items...",
+)
+_SHELL_CREATE_MOVE_LABEL = QT_TRANSLATE_NOOP(
+    "WindowsShellRegistry",
+    "Create MIX here and move selected items...",
+)
+_SHELL_EXTRACT_LABEL = QT_TRANSLATE_NOOP(
+    "WindowsShellRegistry",
+    "Extract selected containers into same-name folders...",
+)
 _MIX_PROGID = "RA2AYRCFRE.MIXBrowser.MIX"
+_ICON_FINGERPRINT_VALUE = "IconResourceFingerprint"
 _APPLICATION_ICON_PATH = (
     Path(__file__).resolve().parents[2] / "data" / "icons" / "MIX-EXE.ico"
 )
@@ -73,6 +92,24 @@ _CONTAINER_ICON_PATHS = {
     / "icons"
     / f"{extension[1:].upper()}-FILE.ico"
     for extension in MIX_CONTAINER_SUFFIXES
+}
+
+
+def _icon_resource_fingerprint(path: Path) -> str:
+    try:
+        stat = path.stat()
+    except OSError:
+        return "missing"
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+_APPLICATION_ICON_FINGERPRINT = _icon_resource_fingerprint(
+    Path(_APPLICATION_ICON_SOURCE)
+)
+_MIX_ICON_FINGERPRINT = _icon_resource_fingerprint(_MIX_ICON_PATH)
+_CONTAINER_ICON_FINGERPRINTS = {
+    extension: _icon_resource_fingerprint(path)
+    for extension, path in _CONTAINER_ICON_PATHS.items()
 }
 _REGISTERED_APPLICATIONS = r"Software\RegisteredApplications"
 _APPLICATION_NAME = APPLICATION_DISPLAY_NAME
@@ -265,7 +302,7 @@ class WindowsShellRegistry:
             extension: self._verb_needs_refresh(
                 self._container_extract_context_verb(extension),
                 self._shell_menu_label(
-                    "Extract selected containers into same-name folders..."
+                    _SHELL_EXTRACT_LABEL
                 ),
                 self._shell_operation_commands["extract_containers"],
                 multi_select=True,
@@ -289,7 +326,7 @@ class WindowsShellRegistry:
         cascade_extract_needs_refresh = self._verb_needs_refresh(
             _FILE_CONTEXT_MENU_EXTRACT_VERB,
             self._shell_menu_label(
-                "Extract selected containers into same-name folders..."
+                _SHELL_EXTRACT_LABEL
             ),
             self._shell_operation_commands["extract_containers"],
             multi_select=True,
@@ -341,7 +378,7 @@ class WindowsShellRegistry:
                         and self._verb_needs_refresh(
                             _FILE_CONTEXT_MENU_COPY_VERB,
                             self._shell_menu_label(
-                                "Create MIX here and copy selected items..."
+                                _SHELL_CREATE_COPY_LABEL
                             ),
                             self._shell_operation_commands["pack_copy"],
                             multi_select=True,
@@ -350,7 +387,7 @@ class WindowsShellRegistry:
                         and self._verb_needs_refresh(
                             _FILE_CONTEXT_MENU_MOVE_VERB,
                             self._shell_menu_label(
-                                "Create MIX here and move selected items..."
+                                _SHELL_CREATE_MOVE_LABEL
                             ),
                             self._shell_operation_commands["pack_move"],
                             multi_select=True,
@@ -366,7 +403,7 @@ class WindowsShellRegistry:
                     (copy_enabled and self._verb_needs_refresh(
                         _FILE_MIX_COPY_VERB,
                         self._shell_menu_label(
-                            "Create MIX here and copy selected items..."
+                            _SHELL_CREATE_COPY_LABEL
                         ),
                         self._shell_operation_commands["pack_copy"],
                         multi_select=True,
@@ -374,7 +411,7 @@ class WindowsShellRegistry:
                     or (move_enabled and self._verb_needs_refresh(
                         _FILE_MIX_MOVE_VERB,
                         self._shell_menu_label(
-                            "Create MIX here and move selected items..."
+                            _SHELL_CREATE_MOVE_LABEL
                         ),
                         self._shell_operation_commands["pack_move"],
                         multi_select=True,
@@ -447,7 +484,7 @@ class WindowsShellRegistry:
                 self._verb_needs_refresh(
                     _FILE_MIX_COPY_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and copy selected items..."
+                        _SHELL_CREATE_COPY_LABEL
                     ),
                     self._shell_operation_commands["pack_copy"],
                     multi_select=True,
@@ -455,7 +492,7 @@ class WindowsShellRegistry:
                 self._verb_needs_refresh(
                     _FILE_CONTEXT_MENU_COPY_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and copy selected items..."
+                        _SHELL_CREATE_COPY_LABEL
                     ),
                     self._shell_operation_commands["pack_copy"],
                     multi_select=True,
@@ -469,7 +506,7 @@ class WindowsShellRegistry:
                 self._verb_needs_refresh(
                     _FILE_MIX_MOVE_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and move selected items..."
+                        _SHELL_CREATE_MOVE_LABEL
                     ),
                     self._shell_operation_commands["pack_move"],
                     multi_select=True,
@@ -477,7 +514,7 @@ class WindowsShellRegistry:
                 self._verb_needs_refresh(
                     _FILE_CONTEXT_MENU_MOVE_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and move selected items..."
+                        _SHELL_CREATE_MOVE_LABEL
                     ),
                     self._shell_operation_commands["pack_move"],
                     multi_select=True,
@@ -551,6 +588,8 @@ class WindowsShellRegistry:
             self._value(hive, path, "MUIVerb") == _APPLICATION_NAME
             and self._value(hive, path, "SubCommands") == ""
             and self._value(hive, path, "Icon") == _APPLICATION_ICON_VALUE
+            and self._value(hive, path, _ICON_FINGERPRINT_VALUE)
+            == _APPLICATION_ICON_FINGERPRINT
             and self._value(hive, path, _REGISTRATION_OWNER) == _APPLICATION_NAME
             and self._value(hive, path, "AppliesTo") == applies_to
         )
@@ -572,6 +611,13 @@ class WindowsShellRegistry:
             winreg.SetValueEx(key, "MUIVerb", 0, winreg.REG_SZ, _APPLICATION_NAME)
             winreg.SetValueEx(key, "SubCommands", 0, winreg.REG_SZ, "")
             winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, _APPLICATION_ICON_VALUE)
+            winreg.SetValueEx(
+                key,
+                _ICON_FINGERPRINT_VALUE,
+                0,
+                winreg.REG_SZ,
+                _APPLICATION_ICON_FINGERPRINT,
+            )
             winreg.SetValueEx(
                 key,
                 _REGISTRATION_OWNER,
@@ -676,7 +722,7 @@ class WindowsShellRegistry:
                     self._write_verb(
                         _FILE_CONTEXT_MENU_COPY_VERB,
                         self._shell_menu_label(
-                            "Create MIX here and copy selected items..."
+                            _SHELL_CREATE_COPY_LABEL
                         ),
                         self._shell_operation_commands["pack_copy"],
                         multi_select=True,
@@ -685,7 +731,7 @@ class WindowsShellRegistry:
                     self._write_verb(
                         _FILE_CONTEXT_MENU_MOVE_VERB,
                         self._shell_menu_label(
-                            "Create MIX here and move selected items..."
+                            _SHELL_CREATE_MOVE_LABEL
                         ),
                         self._shell_operation_commands["pack_move"],
                         multi_select=True,
@@ -700,7 +746,7 @@ class WindowsShellRegistry:
                     self._write_verb(
                         _FILE_CONTEXT_MENU_EXTRACT_VERB,
                         self._shell_menu_label(
-                            "Extract selected containers into same-name folders..."
+                            _SHELL_EXTRACT_LABEL
                         ),
                         self._shell_operation_commands["extract_containers"],
                         multi_select=True,
@@ -711,7 +757,7 @@ class WindowsShellRegistry:
                 self._write_verb(
                     _FILE_MIX_COPY_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and copy selected items..."
+                        _SHELL_CREATE_COPY_LABEL
                     ),
                     self._shell_operation_commands["pack_copy"],
                     multi_select=True,
@@ -720,7 +766,7 @@ class WindowsShellRegistry:
                 self._write_verb(
                     _FILE_MIX_MOVE_VERB,
                     self._shell_menu_label(
-                        "Create MIX here and move selected items..."
+                        _SHELL_CREATE_MOVE_LABEL
                     ),
                     self._shell_operation_commands["pack_move"],
                     multi_select=True,
@@ -734,7 +780,7 @@ class WindowsShellRegistry:
                 self._write_verb(
                     self._container_extract_context_verb(extension),
                     self._shell_menu_label(
-                        "Extract selected containers into same-name folders..."
+                        _SHELL_EXTRACT_LABEL
                     ),
                     self._shell_operation_commands["extract_containers"],
                     multi_select=True,
@@ -1014,6 +1060,12 @@ class WindowsShellRegistry:
             or command != expected_command
             or self._value(winreg.HKEY_CURRENT_USER, path, "Icon")
             != _APPLICATION_ICON_VALUE
+            or self._value(
+                winreg.HKEY_CURRENT_USER,
+                path,
+                _ICON_FINGERPRINT_VALUE,
+            )
+            != _APPLICATION_ICON_FINGERPRINT
             or self._value(winreg.HKEY_CURRENT_USER, path, "MultiSelectModel")
             != ("Player" if multi_select else None)
             or self._value(winreg.HKEY_CURRENT_USER, path, "AppliesTo")
@@ -1051,7 +1103,7 @@ class WindowsShellRegistry:
     @staticmethod
     def _browse_menu_label() -> str:
         return WindowsShellRegistry._shell_menu_label(
-            "Browse with {0}",
+            _SHELL_BROWSE_LABEL,
             APPLICATION_DISPLAY_NAME,
         )
 
@@ -1156,6 +1208,12 @@ class WindowsShellRegistry:
         return (
             command != self._open_command
             or icon != f'"{_CONTAINER_ICON_PATHS[extension]}",0'
+            or self._value(
+                winreg.HKEY_CURRENT_USER,
+                progid_key + r"\DefaultIcon",
+                _ICON_FINGERPRINT_VALUE,
+            )
+            != _CONTAINER_ICON_FINGERPRINTS[extension]
             or not capabilities_path_is_current
             or legacy_capabilities_path_remains
             or capability_progid != progid
@@ -1224,6 +1282,13 @@ class WindowsShellRegistry:
                 0,
                 winreg.REG_SZ,
                 _APPLICATION_ICON_VALUE,
+            )
+            winreg.SetValueEx(
+                key,
+                _ICON_FINGERPRINT_VALUE,
+                0,
+                winreg.REG_SZ,
+                _APPLICATION_ICON_FINGERPRINT,
             )
             winreg.SetValueEx(
                 key,
@@ -1311,6 +1376,8 @@ class WindowsShellRegistry:
             == _MIX_SHELL_NEW_MENU_TEXT
             and self._value(hive, _MIX_SHELL_NEW, "IconPath")
             == _MIX_SHELL_NEW_ICON_PATH
+            and self._value(hive, _MIX_SHELL_NEW, _ICON_FINGERPRINT_VALUE)
+            == _MIX_ICON_FINGERPRINT
             and self._value(hive, _MIX_SHELL_NEW, "NullFile") is None
         )
         has_legacy_shell_new = (
@@ -1398,6 +1465,13 @@ class WindowsShellRegistry:
                 0,
                 winreg.REG_SZ,
                 _MIX_SHELL_NEW_ICON_PATH,
+            )
+            winreg.SetValueEx(
+                key,
+                _ICON_FINGERPRINT_VALUE,
+                0,
+                winreg.REG_SZ,
+                _MIX_ICON_FINGERPRINT,
             )
             winreg.SetValueEx(
                 key,
@@ -1741,6 +1815,12 @@ class WindowsShellRegistry:
         self._delete_value_if_equal(
             hive,
             path,
+            _ICON_FINGERPRINT_VALUE,
+            None,
+        )
+        self._delete_value_if_equal(
+            hive,
+            path,
             _MIX_SHELL_NEW_OWNER,
             _APPLICATION_NAME,
         )
@@ -1818,6 +1898,13 @@ class WindowsShellRegistry:
                 winreg.KEY_SET_VALUE,
             ) as key:
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f'"{icon_path}",0')
+                winreg.SetValueEx(
+                    key,
+                    _ICON_FINGERPRINT_VALUE,
+                    0,
+                    winreg.REG_SZ,
+                    _CONTAINER_ICON_FINGERPRINTS[extension],
+                )
             with winreg.CreateKeyEx(
                 winreg.HKEY_CURRENT_USER,
                 progid_key + r"\shell\open\command",
